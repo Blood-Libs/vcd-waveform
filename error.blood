@@ -1,0 +1,77 @@
+/// Zero-allocation error taxonomy for IEEE 1364 Value Change Dump (VCD) parsing and encoding.
+///
+/// Both `ParseErrorKind` and `VcdError` are `@derive(Copy, Eq, Show)` with zero heap
+/// allocations so streaming parsers and `@budget(max_heap_allocs: 0)` kernels remain
+/// allocation-free on both success and failure paths.
+namespace vcd_waveform
+
+/// Specific kind of recoverable VCD syntax, validation, or encoding error.
+@derive(Copy, Eq, Show)
+pub enum ParseErrorKind {
+    /// Input ended before completing the current command, token, or header block.
+    UnexpectedEof
+    /// Token or text block contained invalid UTF-8 bytes.
+    InvalidUtf8
+    /// Encountered an unexpected leading byte at the start of a command.
+    UnexpectedCharacter { pub byte: u8 }
+    /// Expected the closing `$end` keyword token.
+    ExpectedEndCommand
+    /// Encountered `$end` outside of an active simulation command block.
+    UnmatchedEnd
+    /// Encountered an unrecognized `$<keyword>` command.
+    UnknownCommand
+    /// Encountered a command that is not permitted inside the header or scope definition.
+    UnexpectedHeaderCommand
+    /// Nested `$scope` depth exceeded the configured safety limit (`MAX_SCOPE_DEPTH`).
+    ScopeTooDeep
+    /// Reached `$enddefinitions` or EOF while one or more `$scope` blocks were still open.
+    UnclosedScope
+    /// Encountered `$upscope` when no `$scope` was open.
+    UnmatchedUpscope
+    /// Expected a valid decimal integer (timestamp, timescale magnitude, var width, or index).
+    InvalidInteger
+    /// Decimal integer exceeded the destination integer width (`u32`, `i32`, or `u64`).
+    IntegerOverflow
+    /// Expected a valid IEEE-754 floating-point number after `r`/`R`.
+    InvalidFloat
+    /// Unrecognized `$timescale` unit (expected `s`, `ms`, `us`, `ns`, `ps`, or `fs`).
+    InvalidTimescaleUnit
+    /// Unrecognized `$scope` type identifier.
+    InvalidScopeType
+    /// Unrecognized `$var` type identifier.
+    InvalidVarType
+    /// Malformed bit-select `[i]` or range `[msb:lsb]` reference index.
+    InvalidReferenceIndex
+    /// Invalid four-state logic character (expected `'0'`, `'1'`, `'x'`, `'X'`, `'z'`, or `'Z'`).
+    InvalidValueChar { pub byte: u8 }
+    /// Identifier code was empty.
+    EmptyIdCode
+    /// Identifier code contained a byte outside printable ASCII `0x21..=0x7E` (`'!'..='~'`).
+    InvalidIdCodeChar { pub byte: u8 }
+    /// Identifier code exceeded 64-bit bijective base-94 range (>10 characters or overflow).
+    IdCodeTooLong
+    /// Vector value change (`b`/`B`) contained no bit digits before its identifier code.
+    EmptyVector
+    /// String value change (`s`/`S`) contained no string payload before its identifier code.
+    EmptyStringValue
+}
+
+/// Recoverable VCD parse or encode error carrying a 1-indexed source `line` (`0` when not
+/// tied to a source stream) and structured `ParseErrorKind`.
+@derive(Copy, Eq, Show)
+pub struct VcdError {
+    pub line: u64
+    pub kind: ParseErrorKind
+}
+
+/// Construct a `VcdError` at a 1-indexed source line number.
+@inline(always)
+pub fn VcdError.at(line: u64, kind: ParseErrorKind) -> VcdError {
+    VcdError { line, kind }
+}
+
+/// Construct a standalone `VcdError` without a stream line (`line == 0`).
+@inline(always)
+pub fn VcdError.new(kind: ParseErrorKind) -> VcdError {
+    VcdError { line: 0u64, kind }
+}

@@ -1,0 +1,309 @@
+/// Round-trip, API, and error-guard tests for `VcdWriter`.
+namespace vcd_waveform
+
+test "writer_full_header_and_waveform_roundtrip" {
+    let w: VcdWriter = VcdWriter.with_capacity(1024u64)
+    w.date("2026-12-31T00:00:00Z")
+    w.version("vcd_waveform 0.1.0")
+    w.timescale(1u32, .NS)
+    w.comment("RISC-V simulation trace")
+
+    w.add_module("top")
+    let clk: IdCode = w.add_wire(1u32, "clk")
+    let rst: IdCode = w.add_var(.Reg, 1u32, "rst_n", .Some(.BitSelect(0i32)))
+    w.scope_def(.Interface, "axi")
+    let addr: IdCode = w.add_var(.Logic, 32u32, "awaddr", .Some(.Range(31i32, 0i32)))
+    let freq: IdCode = w.add_var(.Real, 64u32, "pll_mhz", .None)
+    let state: IdCode = w.add_var(.String, 0u32, "fsm", .None)
+    w.upscope()?
+    w.upscope()?
+    w.enddefinitions()?
+
+    w.begin(.Dumpvars)
+    w.change_scalar(clk, .V0)
+    w.change_scalar_bool(rst, false)
+    w.change_vector(addr, [.X, .X, .X, .X])
+    w.change_real(freq, 125.5)
+    w.change_string(state, "RESET")
+    w.end()
+
+    w.timestamp(0u64)
+    w.change_scalar(clk, .V1)
+    w.change_scalar_bool(rst, true)
+    w.change_vector_u64(addr, 0x0000_1004u64, 16u32)
+    w.change_real(freq, -0.25)
+    w.change_string(state, "FETCH")
+
+    w.comment("pause dump")
+    w.begin(.Dumpoff)
+    w.change_scalar(clk, .X)
+    w.end()
+
+    w.timestamp(50u64)
+    w.begin(.Dumpon)
+    w.change_scalar(clk, .V0)
+    w.end()
+
+    w.timestamp(100u64)
+    w.begin(.Dumpall)
+    w.change_vector_bytes(addr, "10101010")?
+    w.end()
+
+    assert !w.is_empty()
+    assert w.scope_depth() == 0u64
+    let _ = w.to_str()?
+
+    let p: Parser = Parser.new(w.as_bytes())
+    let h: Header = p.parse_header()?
+    assert h.date == .Some("2026-12-31T00:00:00Z")
+    assert h.version == .Some("vcd_waveform 0.1.0")
+    assert h.timescale == .Some(Timescale { magnitude: 1u32, unit: .NS })
+    assert h.var_count() == 5u64
+
+    let .Some(v_addr) = h.find_var(["top", "axi", "awaddr"]) else { assert false; return }
+    assert v_addr.var_type == .Logic
+    assert v_addr.size == 32u32
+    assert v_addr.code == addr
+    assert v_addr.index == .Some(.Range(31i32, 0i32))
+
+    assert p.next_command()? == .Some(.Begin(.Dumpvars))
+    assert p.next_command()? == .Some(.ChangeScalar(clk, .V0))
+    assert p.next_command()? == .Some(.ChangeScalar(rst, .V0))
+    assert p.next_command()? == .Some(.ChangeVector(addr, "xxxx"))
+    let .Some(.ChangeReal(r_id0, r_v0)) = p.next_command()? else { assert false; return }
+    assert r_id0 == freq && r_v0 == 125.5
+    assert p.next_command()? == .Some(.ChangeString(state, "RESET"))
+    assert p.next_command()? == .Some(.End(.Dumpvars))
+
+    assert p.next_command()? == .Some(.Timestamp(0u64))
+    assert p.next_command()? == .Some(.ChangeScalar(clk, .V1))
+    assert p.next_command()? == .Some(.ChangeScalar(rst, .V1))
+    assert p.next_command()? == .Some(.ChangeVector(addr, "0001000000000100"))
+    let .Some(.ChangeReal(r_id1, r_v1)) = p.next_command()? else { assert false; return }
+    assert r_id1 == freq && r_v1 == -0.25
+    assert p.next_command()? == .Some(.ChangeString(state, "FETCH"))
+
+    assert p.next_command()? == .Some(.Comment("pause dump"))
+    assert p.next_command()? == .Some(.Begin(.Dumpoff))
+    assert p.next_command()? == .Some(.ChangeScalar(clk, .X))
+    assert p.next_command()? == .Some(.End(.Dumpoff))
+
+    assert p.next_command()? == .Some(.Timestamp(50u64))
+    assert p.next_command()? == .Some(.Begin(.Dumpon))
+    assert p.next_command()? == .Some(.ChangeScalar(clk, .V0))
+    assert p.next_command()? == .Some(.End(.Dumpon))
+
+    assert p.next_command()? == .Some(.Timestamp(100u64))
+    assert p.next_command()? == .Some(.Begin(.Dumpall))
+    assert p.next_command()? == .Some(.ChangeVector(addr, "10101010"))
+    assert p.next_command()? == .Some(.End(.Dumpall))
+    assert p.next_command()? == .None
+}
+
+test "writer_header_struct_roundtrip" {
+    let raw: str = "$$date\n  Thu Dec 31 2026\n$$end\n"
+    raw.push("$$version\n  Icarus Verilog 12.0\n$$end\n")
+    raw.push("$$timescale 10 ps $$end\n")
+    raw.push("$$comment Top comment $$end\n")
+    raw.push("$$scope module root $$end\n")
+    raw.push("  $$var wire 1 ! clk $$end\n")
+    raw.push("  $$scope task step $$end\n")
+    raw.push("    $$var integer 32 \" iter [31:0] $$end\n")
+    raw.push("    $$comment nested comment $$end\n")
+    raw.push("  $$upscope $$end\n")
+    raw.push("$$upscope $$end\n")
+    raw.push("$$enddefinitions $$end\n")
+
+    let p1: Parser = Parser.new(raw)
+    let h1: Header = p1.parse_header()?
+
+    let w: VcdWriter = VcdWriter.new()
+    w.header(h1)?
+    let out: Vec<u8> = w.into_vec()
+
+    let p2: Parser = Parser.new(out.view_of())
+    let h2: Header = p2.parse_header()?
+    assert h1 == h2
+}
+
+test "writer_command_view_stream_reencode" {
+    let src: str = "$$date 2026 $$end\n"
+    src.push("$$version test $$end\n")
+    src.push("$$timescale 1ns $$end\n")
+    src.push("$$scope module uut $$end\n")
+    src.push("$$var wire 1 ! a $$end\n")
+    src.push("$$var wire 4 \" b [3:0] $$end\n")
+    src.push("$$var real 64 # c $$end\n")
+    src.push("$$var string 0 $$ s $$end\n")
+    src.push("$$upscope $$end\n")
+    src.push("$$enddefinitions $$end\n")
+    src.push("$$dumpvars\n0!\nb0101 \"\nr2.5 #\nsINIT $$\n$$end\n")
+    src.push("#10\n1!\nb1111 \"\nr-1.25 #\nsRUN $$\n")
+
+    let p1: Parser = Parser.new(src)
+    let w: VcdWriter = VcdWriter.new()
+    loop {
+        let .Some(cmd) = p1.next_command()? else { break }
+        w.command_view(cmd)?
+    }
+
+    // Re-parse both streams side by side and assert identical CommandViews
+    let pa: Parser = Parser.new(src)
+    let pb: Parser = Parser.new(w.as_bytes())
+    let count: u64 = 0u64
+    loop {
+        let ca: Option<CommandView> = pa.next_command()?
+        let cb: Option<CommandView> = pb.next_command()?
+        assert ca == cb
+        if ca is .None {
+            break
+        }
+        count += 1u64
+    }
+    assert count == 21u64
+}
+
+test "writer_clear_and_reuse" {
+    let w: VcdWriter = VcdWriter.new()
+    w.add_module("m1")
+    let a: IdCode = w.add_wire(1u32, "a")
+    assert a == IdCode.from_u64(0u64)
+    w.upscope()?
+    w.enddefinitions()?
+    assert w.len() > 0u64
+
+    w.clear()
+    assert w.is_empty()
+    assert w.scope_depth() == 0u64
+    w.add_module("m2")
+    let b: IdCode = w.add_wire(1u32, "b")
+    assert b == IdCode.from_u64(0u64)
+    w.upscope()?
+    w.enddefinitions()?
+    let p: Parser = Parser.new(w.as_bytes())
+    let h: Header = p.parse_header()?
+    assert h.find_var(["m2", "b"]) is .Some(_)
+    assert h.find_var(["m1", "a"]) is .None
+}
+
+test "writer_auto_id_and_explicit_jump" {
+    let w: VcdWriter = VcdWriter.new()
+    w.add_module("top")
+    let id0: IdCode = w.add_wire(1u32, "w0")
+    assert id0 == IdCode.from_u64(0u64)
+    w.var_def(.Wire, 8u32, IdCode.from_u64(500u64), "w500", .None)
+    let id501: IdCode = w.add_wire(1u32, "w501")
+    assert id501 == IdCode.from_u64(501u64)
+    w.upscope()?
+    w.enddefinitions()?
+    let p: Parser = Parser.new(w.as_bytes())
+    let h: Header = p.parse_header()?
+    let .Some(v) = h.find_var(["top", "w501"]) else { assert false; return }
+    assert v.code == IdCode.from_u64(501u64)
+}
+
+test "writer_error_guards" {
+    let w: VcdWriter = VcdWriter.new()
+    assert (try w.upscope()) == .Err(VcdError.new(.UnmatchedUpscope))
+
+    w.add_module("open_mod")
+    assert (try w.enddefinitions()) == .Err(VcdError.new(.UnclosedScope))
+    w.upscope()?
+    w.enddefinitions()?
+
+    assert (try w.change_vector_bytes(IdCode.first(), "")) == .Err(VcdError.new(.EmptyVector))
+    assert (try w.change_vector_bytes(IdCode.first(), "1090"))
+        == .Err(VcdError.new(.InvalidValueChar { byte: '9' }))
+}
+
+test "writer_clocked_shift_register_roundtrip" {
+    // Port of rust-vcd lib.rs documentation example: shift out 0xC0DE1234 and decode it back
+    let expected: u32 = 0xC0DE_1234u32
+    let w: VcdWriter = VcdWriter.with_capacity(2048u64)
+    w.timescale(1u32, .US)
+    w.add_module("top")
+    let clock_id: IdCode = w.add_wire(1u32, "clock")
+    let data_id: IdCode = w.add_wire(1u32, "data")
+    w.upscope()?
+    w.enddefinitions()?
+
+    w.begin(.Dumpvars)
+    w.change_scalar(clock_id, .V0)
+    w.change_scalar(data_id, .V0)
+    w.end()
+
+    let t: u64 = 0u64
+    let bit: u32 = 0u32
+    while bit < 32u32 {
+        t += 4u64
+        w.timestamp(t)
+        w.change_scalar(clock_id, .V1)
+        w.change_scalar_bool(data_id, ((expected >> bit) & 1u32) != 0u32)
+
+        t += 4u64
+        w.timestamp(t)
+        w.change_scalar(clock_id, .V0)
+        bit += 1u32
+    }
+
+    let p: Parser = Parser.new(w.as_bytes())
+    let h: Header = p.parse_header()?
+    let .Some(clk_var) = h.find_var(["top", "clock"]) else { assert false; return }
+    let .Some(dat_var) = h.find_var(["top", "data"]) else { assert false; return }
+    let clk_code: IdCode = clk_var.code
+    let dat_code: IdCode = dat_var.code
+
+    let shift_reg: u32 = 0u32
+    let data_val: Value = .X
+    let clock_val: Value = .X
+    loop {
+        let .Some(cmd) = p.next_command()? else { break }
+        match cmd {
+            .ChangeScalar(id, v) => {
+                if id == clk_code {
+                    if clock_val == .V1 && v == .V0 {
+                        let sb: u32 = if data_val == .V1 { 1u32 << 31u32 } else { 0u32 }
+                        shift_reg = (shift_reg >> 1u32) | sb
+                    }
+                    clock_val = v
+                } else if id == dat_code {
+                    data_val = v
+                }
+            },
+            _ => (),
+        }
+    }
+    assert shift_reg == expected
+}
+
+test "writer_real_shortest_exact_roundtrip" {
+    let vals: [f64; 9] = [
+        0.0,
+        -0.0,
+        1.5,
+        -0.25,
+        0.1,
+        3.141592653589793,
+        1e-100,
+        1e100,
+        -42.125,
+    ]
+    let w: VcdWriter = VcdWriter.new()
+    w.enddefinitions()?
+    let i: u64 = 0u64
+    while i < 9u64 {
+        w.change_real(IdCode.from_u64(i), vals[i])
+        i += 1u64
+    }
+
+    let p: Parser = Parser.new(w.as_bytes())
+    let _ = p.parse_header()?
+    let j: u64 = 0u64
+    while j < 9u64 {
+        let .Some(.ChangeReal(id, v)) = p.next_command()? else { assert false; return }
+        assert id == IdCode.from_u64(j)
+        assert v.to_bits() == vals[j].to_bits()
+        j += 1u64
+    }
+    assert p.next_command()? == .None
+}

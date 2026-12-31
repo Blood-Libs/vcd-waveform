@@ -1,0 +1,302 @@
+/// Zero-allocation (`@budget(max_heap_allocs: 0)`) proofs, `std.Tape` property round-trip
+/// tests, and zero-trap fuzzing tests for `vcd_waveform`.
+namespace vcd_waveform
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn zero_alloc_stream_body(body: [u8]) -> u64 fails { VcdError } {
+    let p: Parser = Parser.new(body)
+    let acc: u64 = 0u64
+    let count: u64 = 0u64
+    loop {
+        let .Some(cmd) = p.next_command()? else { break }
+        match cmd {
+            .Timestamp(ts) => acc = (acc ^ ts) * 0x0100_0000_01b3u64,
+            .ChangeScalar(id, val) => {
+                acc = (acc ^ id.to_u64() ^ val.to_u8().to_u64()) * 0x0100_0000_01b3u64
+            },
+            .ChangeVector(id, bits) => {
+                acc = (acc ^ id.to_u64() ^ bits.len()) * 0x0100_0000_01b3u64
+                let i: u64 = 0u64
+                while i < bits.len() {
+                    acc = (acc ^ decode_value_byte(bits[i]).to_u64()) * 0x0100_0000_01b3u64
+                    i += 1u64
+                }
+            },
+            .ChangeReal(id, val) => {
+                acc = (acc ^ id.to_u64() ^ val.to_bits()) * 0x0100_0000_01b3u64
+            },
+            .ChangeString(id, s) => {
+                acc = (acc ^ id.to_u64() ^ s.len()) * 0x0100_0000_01b3u64
+            },
+            .Begin(sc) => acc = (acc ^ sc.to_u8().to_u64()) * 0x0100_0000_01b3u64,
+            .End(sc) => acc = (acc ^ (sc.to_u8().to_u64() + 16u64)) * 0x0100_0000_01b3u64,
+            .Comment(c) => acc = (acc ^ c.len()) * 0x0100_0000_01b3u64,
+            _ => (),
+        }
+        count += 1u64
+    }
+    acc ^ count
+}
+
+test "zero_alloc_proof_stream_all_value_change_commands" {
+    let body: str = "$$dumpvars\n"
+    body.push("0!\n")
+    body.push("1 \"\n")
+    body.push("X#\n")
+    body.push("z$$\n")
+    body.push("b1010xXzZ n0\n")
+    body.push("r1.5 n1\n")
+    body.push("sIDLE n2\n")
+    body.push("$$end\n")
+    body.push("#0\n")
+    body.push("1!\n")
+    body.push("b0000000000000000000000000000000000000000000000000000000011001010 n0\n")
+    body.push("r-0.25 n1\n")
+    body.push("r42.125 n1\n")
+    body.push("SACTIVE n2\n")
+    body.push("$$comment streaming comment zero alloc $$end\n")
+    body.push("$$dumpoff\n")
+    body.push("x!\n")
+    body.push("$$end\n")
+    body.push("#100\n")
+    body.push("$$dumpon\n")
+    body.push("0!\n")
+    body.push("$$end\n")
+    body.push("#200\n")
+    body.push("$$dumpall\n")
+    body.push("1!\n")
+    body.push("b1111 n10\n")
+    body.push("$$end\n")
+
+    let out: u64 = zero_alloc_stream_body(body)?
+    assert out != 0u64
+}
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn zero_alloc_stream_full_file(vcd: [u8]) -> u64 fails { VcdError } {
+    let p: Parser = Parser.new(vcd)
+    let cmds: u64 = 0u64
+    loop {
+        let .Some(cmd) = p.next_command()? else { break }
+        match cmd {
+            .Date(b) | .Version(b) | .Comment(b) => cmds += b.len() + 1u64,
+            .Timescale(ts) => cmds += ts.magnitude.to_u64() + ts.unit.to_u8().to_u64(),
+            .ScopeDef { identifier, .. } => cmds += identifier.len() + 1u64,
+            .Upscope | .Enddefinitions => cmds += 1u64,
+            .VarDef { size, code, reference, .. } => cmds += size.to_u64() + code.to_u64() + reference.len(),
+            .Timestamp(ts) => cmds += ts + 1u64,
+            .ChangeScalar(id, v) => cmds += id.to_u64() + v.to_u8().to_u64(),
+            .ChangeVector(id, bits) => cmds += id.to_u64() + bits.len(),
+            .ChangeReal(id, _) => cmds += id.to_u64() + 1u64,
+            .ChangeString(id, s) => cmds += id.to_u64() + s.len(),
+            .Begin(sc) | .End(sc) => cmds += sc.to_u8().to_u64() + 1u64,
+        }
+    }
+    cmds
+}
+
+test "zero_alloc_proof_stream_full_vcd_file_including_header" {
+    let full: str = "$$date 2026-12-31 $$end\n"
+    full.push("$$version vcd_waveform $$end\n")
+    full.push("$$timescale 10ps $$end\n")
+    full.push("$$scope module cpu $$end\n")
+    full.push("$$var wire 1 ! clk $$end\n")
+    full.push("$$var logic 32 \" pc [31:0] $$end\n")
+    full.push("$$var real 64 # temp $$end\n")
+    full.push("$$var string 0 $$ state $$end\n")
+    full.push("$$upscope $$end\n")
+    full.push("$$enddefinitions $$end\n")
+    full.push("$$dumpvars\n0!\nb00000000 \"\nr25.5 #\nsBOOT $$\n$$end\n")
+    full.push("#10\n1!\nb00000100 \"\nr26.25 #\nsRUN $$\n")
+
+    let score: u64 = zero_alloc_stream_full_file(full)?
+    assert score > 0u64
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_primitives_and_errors(raw_id: [u8], raw_idx: [u8], bad_vcd: [u8]) -> u64 {
+    let id: IdCode = IdCode.parse_bytes(raw_id) catch { VcdError { .. } => IdCode.first() }
+    let buf: [u8; 10] = [0u8; 10]
+    let n: u64 = id.encode_buf(mut buf)
+    let id2: IdCode = IdCode.parse_bytes(buf[0u64..n]) catch { VcdError { .. } => IdCode.first() }
+    assert id2 == id
+
+    let idx: Result<ReferenceIndex, VcdError> = try ReferenceIndex.parse_bytes(raw_idx)
+    assert idx is .Ok(_)
+
+    let p: Parser = Parser.new(bad_vcd)
+    let err: Result<Option<CommandView>, VcdError> = try p.next_command()
+    assert err is .Err(_)
+    n + id.to_u64()
+}
+
+test "zero_alloc_proof_primitives_and_error_paths" {
+    let r: u64 = zero_alloc_primitives_and_errors("n10", "[31:0]", "b102 !\n")
+    assert r == 3u64 + 143051u64
+}
+
+priv fn tape_u8(mut t: std.Tape) -> u8 {
+    t.pick(256u64).to_u8()
+}
+
+priv fn tape_u32(mut t: std.Tape) -> u32 {
+    let a: u32 = tape_u8(mut t).to_u32()
+    let b: u32 = tape_u8(mut t).to_u32()
+    let c: u32 = tape_u8(mut t).to_u32()
+    let d: u32 = tape_u8(mut t).to_u32()
+    (a << 24u32) | (b << 16u32) | (c << 8u32) | d
+}
+
+priv fn tape_u64(mut t: std.Tape) -> u64 {
+    (tape_u32(mut t).to_u64() << 32u64) | tape_u32(mut t).to_u64()
+}
+
+test "property_tape_idcode_bijection" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    // Test both small (1..3 char) and full 64-bit IdCodes
+    let mode: u64 = t.pick(3u64)
+    let raw: u64 = if mode == 0u64 {
+        t.pick(94u64)
+    } else if mode == 1u64 {
+        t.pick(100_000u64)
+    } else {
+        tape_u64(mut t)
+    }
+    let id: IdCode = IdCode.from_u64(raw)
+    let buf: [u8; 10] = [0u8; 10]
+    let n: u64 = id.encode_buf(mut buf)
+    assert n >= 1u64 && n <= 10u64
+    assert id.encoded_len() == n
+    let parsed: IdCode = IdCode.parse_bytes(buf[0u64..n])?
+    assert parsed == id
+    assert parsed.to_u64() == raw
+}
+
+test "property_tape_writer_parser_roundtrip" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let units: [TimescaleUnit; 6] = [.S, .MS, .US, .NS, .PS, .FS]
+    let unit: TimescaleUnit = units[t.pick(6u64)]
+    let mags: [u32; 3] = [1u32, 10u32, 100u32]
+    let mag: u32 = mags[t.pick(3u64)]
+    let vals: [Value; 4] = [.V0, .V1, .X, .Z]
+
+    let w: VcdWriter = VcdWriter.with_capacity(512u64)
+    w.timescale(mag, unit)
+    w.add_module("top")
+    let id_s: IdCode = w.add_wire(1u32, "sig_s")
+    let id_v: IdCode = w.add_var(.Reg, 16u32, "sig_v", .Some(.Range(15i32, 0i32)))
+    let id_r: IdCode = w.add_var(.Real, 64u32, "sig_r", .None)
+    let id_str: IdCode = w.add_var(.String, 0u32, "sig_str", .None)
+    w.upscope()?
+    w.enddefinitions()?
+
+    let ts0: u64 = t.pick(1000u64)
+    let ts1: u64 = ts0 + 1u64 + t.pick(1000u64)
+    let sv0: Value = vals[t.pick(4u64)]
+    let sv1: Value = vals[t.pick(4u64)]
+    let vec_val: u64 = t.pick(65536u64)
+    // Exact dyadic float (k / 8.0) guarantees bit-exact decimal roundtrip
+    let rk: i64 = t.pick(2001u64).to_i64() - 1000i64
+    let rval: f64 = rk.to_f64() / 8.0
+    let labels: [str; 4] = ["IDLE", "LOAD", "EXEC", "WB"]
+    let lbl: str = labels[t.pick(4u64)]
+
+    w.begin(.Dumpvars)
+    w.change_scalar(id_s, sv0)
+    w.end()
+    w.timestamp(ts0)
+    w.change_vector_u64(id_v, vec_val, 16u32)
+    w.change_real(id_r, rval)
+    w.change_string(id_str, lbl)
+    w.timestamp(ts1)
+    w.change_scalar(id_s, sv1)
+
+    let p: Parser = Parser.new(w.as_bytes())
+    let h: Header = p.parse_header()?
+    assert h.timescale == .Some(Timescale { magnitude: mag, unit })
+    assert h.var_count() == 4u64
+
+    assert p.next_command()? == .Some(.Begin(.Dumpvars))
+    assert p.next_command()? == .Some(.ChangeScalar(id_s, sv0))
+    assert p.next_command()? == .Some(.End(.Dumpvars))
+    assert p.next_command()? == .Some(.Timestamp(ts0))
+    let .Some(.ChangeVector(vid, vbits)) = p.next_command()? else { assert false; return }
+    assert vid == id_v && vbits.len() == 16u64
+    let .Some(.ChangeReal(rid, rv)) = p.next_command()? else { assert false; return }
+    assert rid == id_r && rv.to_bits() == rval.to_bits()
+    assert p.next_command()? == .Some(.ChangeString(id_str, lbl))
+    assert p.next_command()? == .Some(.Timestamp(ts1))
+    assert p.next_command()? == .Some(.ChangeScalar(id_s, sv1))
+    assert p.next_command()? == .None
+}
+
+test "fuzz_tape_arbitrary_bytes_next_command_zero_trap" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let n: u64 = t.pick(128u64)
+    let raw: Vec<u8> = Vec.with_capacity<u8>(n)
+    let mode: u64 = t.pick(2u64)
+    let alphabet: [u8; 24] = [
+        '$', '#', '0', '1', 'x', 'X', 'z', 'Z', 'b', 'B', 'r', 'R',
+        's', 'S', ' ', '\n', '\t', '!', '~', '[', ':', ']', 'e', 'd',
+    ]
+    let i: u64 = 0u64
+    while i < n {
+        if mode == 0u64 {
+            raw.push(tape_u8(mut t))
+        } else {
+            raw.push(alphabet[t.pick(24u64)])
+        }
+        i += 1u64
+    }
+
+    let p: Parser = Parser.new(raw.view_of())
+    let steps: u64 = 0u64
+    while steps < 256u64 {
+        let res: Result<Option<CommandView>, VcdError> = try p.next_command()
+        match res {
+            .Ok(.Some(_)) => steps += 1u64,
+            .Ok(.None) => break,
+            .Err(_) => break,
+        }
+    }
+    assert p.pos() <= raw.len()
+}
+
+test "fuzz_tape_arbitrary_bytes_parse_header_zero_trap" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let n: u64 = t.pick(128u64)
+    let raw: Vec<u8> = Vec.with_capacity<u8>(n)
+    let i: u64 = 0u64
+    while i < n {
+        raw.push(tape_u8(mut t))
+        i += 1u64
+    }
+
+    let p: Parser = Parser.new(raw.view_of())
+    let res: Result<Header, VcdError> = try p.parse_header()
+    assert (res is .Ok(_) || res is .Err(_))
+}
+
+test "fuzz_tape_standalone_parsers_zero_trap" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let n: u64 = t.pick(32u64)
+    let raw: Vec<u8> = Vec.with_capacity<u8>(n)
+    let i: u64 = 0u64
+    while i < n {
+        raw.push(tape_u8(mut t))
+        i += 1u64
+    }
+    let s: [u8] = raw.view_of()
+    let r_id: Result<IdCode, VcdError> = try IdCode.parse_bytes(s)
+    let r_idx: Result<ReferenceIndex, VcdError> = try ReferenceIndex.parse_bytes(s)
+    let r_st: Result<ScopeType, VcdError> = try ScopeType.parse_bytes(s)
+    let r_vt: Result<VarType, VcdError> = try VarType.parse_bytes(s)
+    let r_tu: Result<TimescaleUnit, VcdError> = try TimescaleUnit.parse_bytes(s)
+    assert (r_id is .Ok(_) || r_id is .Err(_))
+    assert (r_idx is .Ok(_) || r_idx is .Err(_))
+    assert (r_st is .Ok(_) || r_st is .Err(_))
+    assert (r_vt is .Ok(_) || r_vt is .Err(_))
+    assert (r_tu is .Ok(_) || r_tu is .Err(_))
+}

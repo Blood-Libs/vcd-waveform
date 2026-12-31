@@ -1,0 +1,11 @@
+/// Pure Blood zero-allocation streaming parser, header/hierarchy model, and canonical
+/// writer/encoder for IEEE 1364-2005 §18.2 Value Change Dump (VCD) digital simulation
+/// waveforms (Verilog, SystemVerilog, VHDL, Verilator, Icarus Verilog, GTKWave).
+/// Zero capabilities (`caps: []`), zero `unsafe`, zero external dependencies,
+/// freestanding `wasm32-unknown-unknown` compatible.
+Package {
+    name: "vcd_waveform"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}

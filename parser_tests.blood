@@ -1,0 +1,584 @@
+/// Unit and specification tests for IEEE 1364 VCD types, header parsing, hierarchy lookup,
+/// streaming value-change parsing, and structured error reporting.
+namespace vcd_waveform
+
+test "idcode_roundtrip_sequential_and_extremes" {
+    let id: IdCode = IdCode.first()
+    let i: u64 = 0u64
+    let buf: [u8; 10] = [0u8; 10]
+    while i < 1000u64 {
+        let n: u64 = id.encode_buf(mut buf)
+        assert n >= 1u64 && n <= 10u64
+        assert id.encoded_len() == n
+        let back: IdCode = IdCode.parse_bytes(buf[0u64..n])?
+        assert back == id
+        assert back.to_u64() == i
+        id = id.next()
+        i += 1u64
+    }
+
+    // Exact parity checks against rust-vcd src/idcode.rs
+    assert IdCode.parse("!")? == IdCode.from_u64(0u64)
+    assert IdCode.parse("!")?.to_str() == "!"
+    assert IdCode.parse("#")? == IdCode.from_u64(2u64)
+    assert IdCode.parse("~")? == IdCode.from_u64(93u64)
+    assert IdCode.parse("!!")? == IdCode.from_u64(94u64)
+    assert IdCode.parse("t")? == IdCode.from_u64(83u64)
+    assert IdCode.parse("n0")? == IdCode.from_u64(1581u64)
+    assert IdCode.parse("n0")?.to_str() == "n0"
+    assert IdCode.parse("n10")? == IdCode.from_u64(143051u64)
+    assert IdCode.parse("n11")? == IdCode.from_u64(151887u64)
+    assert IdCode.parse("!!!!!!!!!!")?.to_str() == "!!!!!!!!!!"
+    assert IdCode.parse("~~~~~~~~~")?.to_str() == "~~~~~~~~~"
+    assert IdCode.parse("n999999999")?.to_str() == "n999999999"
+
+    // Full u64.MAX roundtrip
+    let max_id: IdCode = IdCode.from_u64(std.u64.MAX)
+    let max_str: str = max_id.to_str()
+    assert IdCode.parse(max_str)? == max_id
+
+    // Error cases
+    let e_empty: Result<IdCode, VcdError> = try IdCode.parse("")
+    assert e_empty == .Err(VcdError.new(.EmptyIdCode))
+    let e_space: Result<IdCode, VcdError> = try IdCode.parse("a b")
+    assert e_space == .Err(VcdError.new(.InvalidIdCodeChar { byte: ' ' }))
+    let e_del: Result<IdCode, VcdError> = try IdCode.parse_bytes([0x7Fu8])
+    assert e_del == .Err(VcdError.new(.InvalidIdCodeChar { byte: 0x7Fu8 }))
+    let e_long: Result<IdCode, VcdError> = try IdCode.parse("n9999999999")
+    assert e_long == .Err(VcdError.new(.IdCodeTooLong))
+}
+
+test "value_parse_display_and_case_insensitivity" {
+    assert Value.from_byte('0')? == .V0
+    assert Value.from_byte('1')? == .V1
+    assert Value.from_byte('x')? == .X
+    assert Value.from_byte('X')? == .X
+    assert Value.from_byte('z')? == .Z
+    assert Value.from_byte('Z')? == .Z
+
+    assert Value.V0.to_byte() == '0' && Value.V0.to_u8() == 0u8 && Value.V0.as_str() == "0"
+    assert Value.V1.to_byte() == '1' && Value.V1.to_u8() == 1u8 && Value.V1.as_str() == "1"
+    assert Value.X.to_byte() == 'x' && Value.X.to_u8() == 2u8 && Value.X.as_str() == "x"
+    assert Value.Z.to_byte() == 'z' && Value.Z.to_u8() == 3u8 && Value.Z.as_str() == "z"
+
+    assert Value.from_bool(false) == .V0
+    assert Value.from_bool(true) == .V1
+    assert Value.parse("X")? == .X
+    assert Value.parse("z")? == .Z
+
+    assert decode_value_byte('0') == 0u8
+    assert decode_value_byte('1') == 1u8
+    assert decode_value_byte('X') == 2u8
+    assert decode_value_byte('Z') == 3u8
+    assert decode_value_byte('2') == 0xFFu8
+
+    let bad: Result<Value, VcdError> = try Value.from_byte('2')
+    assert bad == .Err(VcdError.new(.InvalidValueChar { byte: '2' }))
+    let bad_len: Result<Value, VcdError> = try Value.parse("01")
+    assert bad_len is .Err(_)
+}
+
+test "timescale_unit_all_variants_and_divisors" {
+    let units: [TimescaleUnit; 6] = [.S, .MS, .US, .NS, .PS, .FS]
+    let names: [str; 6] = ["s", "ms", "us", "ns", "ps", "fs"]
+    let divs: [u64; 6] = [
+        1u64,
+        1_000u64,
+        1_000_000u64,
+        1_000_000_000u64,
+        1_000_000_000_000u64,
+        1_000_000_000_000_000u64,
+    ]
+    let i: u64 = 0u64
+    while i < 6u64 {
+        let u: TimescaleUnit = units[i]
+        assert u.as_str() == names[i]
+        assert u.to_u8() == i.to_u8()
+        assert u.divisor() == divs[i]
+        assert u.fraction() == 1.0 / divs[i].to_f64()
+        assert TimescaleUnit.parse(names[i])? == u
+        i += 1u64
+    }
+    let bad: Result<TimescaleUnit, VcdError> = try TimescaleUnit.parse("xs")
+    assert bad == .Err(VcdError.new(.InvalidTimescaleUnit))
+    let bad2: Result<TimescaleUnit, VcdError> = try TimescaleUnit.parse("nsec")
+    assert bad2 == .Err(VcdError.new(.InvalidTimescaleUnit))
+}
+
+test "scope_type_all_12_variants" {
+    let all: [ScopeType; 12] = [
+        .Module, .Task, .Function, .Begin, .Fork, .Generate,
+        .Struct, .Union, .Class, .Interface, .Package, .Program,
+    ]
+    let i: u64 = 0u64
+    while i < 12u64 {
+        let st: ScopeType = all[i]
+        let s: str = st.as_str()
+        assert ScopeType.parse(s)? == st
+        i += 1u64
+    }
+    let bad: Result<ScopeType, VcdError> = try ScopeType.parse("unknown_scope")
+    assert bad == .Err(VcdError.new(.InvalidScopeType))
+}
+
+test "var_type_all_27_variants" {
+    let all: [VarType; 27] = [
+        .Event, .Integer, .Parameter, .Real, .Reg, .Supply0, .Supply1, .Time,
+        .Tri, .TriAnd, .TriOr, .TriReg, .Tri0, .Tri1, .WAnd, .Wire, .WOr,
+        .String, .Port, .Bit, .Logic, .Int, .ShortInt, .LongInt, .Byte,
+        .Enum, .ShortReal,
+    ]
+    let i: u64 = 0u64
+    while i < 27u64 {
+        let vt: VarType = all[i]
+        let s: str = vt.as_str()
+        assert VarType.parse(s)? == vt
+        i += 1u64
+    }
+    let bad: Result<VarType, VcdError> = try VarType.parse("bogus")
+    assert bad == .Err(VcdError.new(.InvalidVarType))
+    let empty: Result<VarType, VcdError> = try VarType.parse("")
+    assert empty == .Err(VcdError.new(.InvalidVarType))
+}
+
+test "reference_index_bitselect_and_range" {
+    assert ReferenceIndex.parse("[0]")? == .BitSelect(0i32)
+    assert ReferenceIndex.parse("[ 1 ]")? == .BitSelect(1i32)
+    assert ReferenceIndex.parse("[-5]")? == .BitSelect(-5i32)
+    assert ReferenceIndex.parse("[7:0]")? == .Range(7i32, 0i32)
+    assert ReferenceIndex.parse("[12:-4]")? == .Range(12i32, -4i32)
+    assert ReferenceIndex.parse("[ 0 : 8 ]")? == .Range(0i32, 8i32)
+
+    assert ReferenceIndex.BitSelect(42i32).to_str() == "[42]"
+    assert ReferenceIndex.Range(31i32, 0i32).to_str() == "[31:0]"
+    assert ReferenceIndex.Range(12i32, -4i32).to_str() == "[12:-4]"
+
+    let b1: Result<ReferenceIndex, VcdError> = try ReferenceIndex.parse("7:0")
+    assert b1 == .Err(VcdError.new(.InvalidReferenceIndex))
+    let b2: Result<ReferenceIndex, VcdError> = try ReferenceIndex.parse("[]")
+    assert b2 == .Err(VcdError.new(.InvalidReferenceIndex))
+    let b3: Result<ReferenceIndex, VcdError> = try ReferenceIndex.parse("[7:]")
+    assert b3 == .Err(VcdError.new(.InvalidReferenceIndex))
+    let b4: Result<ReferenceIndex, VcdError> = try ReferenceIndex.parse("[a:b]")
+    assert b4 == .Err(VcdError.new(.InvalidReferenceIndex))
+}
+
+test "wikipedia_sample_full_parity" {
+    let sample: str = "\n        $$date\n        Date text.\n        $$end\n"
+    sample.push("        $$version\n        VCD generator text.\n        $$end\n")
+    sample.push("        $$comment\n        Any comment text.\n        $$end\n")
+    sample.push("        $$timescale 100 ns $$end\n")
+    sample.push("        $$scope module logic $$end\n")
+    sample.push("        $$var wire 8 # data $$end\n")
+    sample.push("        $$var wire 1 $$ data_valid $$end\n")
+    sample.push("        $$var wire 1 % en $$end\n")
+    sample.push("        $$var wire 1 & rx_en $$end\n")
+    sample.push("        $$var wire 1 ' tx_en $$end\n")
+    sample.push("        $$var wire 1 ( empty $$end\n")
+    sample.push("        $$var wire 1 ) underrun $$end\n")
+    sample.push("        $$upscope $$end\n")
+    sample.push("        $$enddefinitions $$end\n")
+    sample.push("        $$dumpvars\n")
+    sample.push("        bxxxxxxxx #\n")
+    sample.push("        x$$\n")
+    sample.push("        0%\n")
+    sample.push("        x&\n")
+    sample.push("        x'\n")
+    sample.push("        1(\n")
+    sample.push("        0)\n")
+    sample.push("        $$end\n")
+    sample.push("        #0\n")
+    sample.push("        b10000001 #\n")
+    sample.push("        0$$\n")
+    sample.push("        1%\n")
+    sample.push("        #2211\n")
+    sample.push("        0'\n")
+    sample.push("        #2296\n")
+    sample.push("        b0 #\n")
+    sample.push("        1$$\n")
+    sample.push("        #2302\n")
+    sample.push("        0$$\n")
+    sample.push("        #2303\n")
+
+    let p: Parser = Parser.new(sample)
+    let h: Header = p.parse_header()?
+    assert h.date == .Some("Date text.")
+    assert h.version == .Some("VCD generator text.")
+    assert h.timescale == .Some(Timescale { magnitude: 100u32, unit: .NS })
+    assert h.items.len() == 2u64
+    assert h.var_count() == 7u64
+
+    match h.items[0u64] {
+        .Comment(c) => assert c == "Any comment text.",
+        _ => assert false,
+    }
+
+    let .Some(sc) = h.find_scope(["logic"]) else { assert false; return }
+    assert sc.scope_type == .Module
+    assert sc.identifier == "logic"
+    assert sc.items.len() == 7u64
+
+    let .Some(vdata) = h.find_var(["logic", "data"]) else { assert false; return }
+    assert vdata.var_type == .Wire
+    assert vdata.size == 8u32
+    assert vdata.code == IdCode.from_u64(2u64)
+    assert vdata.reference == "data"
+
+    // Verify all 21 body commands match rust-vcd's wikipedia_sample
+    assert p.next_command()? == .Some(.Begin(.Dumpvars))
+    assert p.next_command()? == .Some(.ChangeVector(IdCode.from_u64(2u64), "xxxxxxxx"))
+    assert p.next_command()? == .Some(.ChangeScalar(IdCode.from_u64(3u64), .X))
+    assert p.next_command()? == .Some(.ChangeScalar(IdCode.from_u64(4u64), .V0))
+    assert p.next_command()? == .Some(.ChangeScalar(IdCode.from_u64(5u64), .X))
+    assert p.next_command()? == .Some(.ChangeScalar(IdCode.from_u64(6u64), .X))
+    assert p.next_command()? == .Some(.ChangeScalar(IdCode.from_u64(7u64), .V1))
+    assert p.next_command()? == .Some(.ChangeScalar(IdCode.from_u64(8u64), .V0))
+    assert p.next_command()? == .Some(.End(.Dumpvars))
+    assert p.next_command()? == .Some(.Timestamp(0u64))
+    assert p.next_command()? == .Some(.ChangeVector(IdCode.from_u64(2u64), "10000001"))
+    assert p.next_command()? == .Some(.ChangeScalar(IdCode.from_u64(3u64), .V0))
+    assert p.next_command()? == .Some(.ChangeScalar(IdCode.from_u64(4u64), .V1))
+    assert p.next_command()? == .Some(.Timestamp(2211u64))
+    assert p.next_command()? == .Some(.ChangeScalar(IdCode.from_u64(6u64), .V0))
+    assert p.next_command()? == .Some(.Timestamp(2296u64))
+    assert p.next_command()? == .Some(.ChangeVector(IdCode.from_u64(2u64), "0"))
+    assert p.next_command()? == .Some(.ChangeScalar(IdCode.from_u64(3u64), .V1))
+    assert p.next_command()? == .Some(.Timestamp(2302u64))
+    assert p.next_command()? == .Some(.ChangeScalar(IdCode.from_u64(3u64), .V0))
+    assert p.next_command()? == .Some(.Timestamp(2303u64))
+    assert p.next_command()? == .None
+    assert p.is_eof()
+}
+
+test "symbiyosys_multichar_ids_and_top_level_vars" {
+    let sample: str = "$$var integer 32 t smt_step $$end\n"
+    sample.push("$$var event 1 ! smt_clock $$end\n")
+    sample.push("$$scope module queue $$end\n")
+    sample.push("$$var wire 8 n11 buffer<0> $$end\n")
+    sample.push("$$var wire 1 n0 i_clk $$end\n")
+    sample.push("$$var wire 5 n10 w_ptr $$end\n")
+    sample.push("$$upscope $$end\n")
+    sample.push("$$enddefinitions $$end\n")
+    sample.push("#0\n1!\nb00000000000000000000000000000000 t\nb1 n0\nb00000 n10\nb00000000 n11\n")
+    sample.push("#5\nb0 n0\n")
+
+    let p: Parser = Parser.new(sample)
+    let h: Header = p.parse_header()?
+    assert h.date == .None
+    assert h.version == .None
+    assert h.timescale == .None
+    assert h.items.len() == 3u64
+
+    let .Some(clk) = h.find_var(["smt_clock"]) else { assert false; return }
+    assert clk.var_type == .Event
+    assert clk.code == IdCode.from_u64(0u64)
+
+    let .Some(buf0) = h.find_var(["queue", "buffer<0>"]) else { assert false; return }
+    assert buf0.code == IdCode.from_u64(151887u64)
+    assert buf0.size == 8u32
+
+    assert p.next_command()? == .Some(.Timestamp(0u64))
+    assert p.next_command()? == .Some(.ChangeScalar(IdCode.from_u64(0u64), .V1))
+    assert p.next_command()? == .Some(.ChangeVector(IdCode.from_u64(83u64), "00000000000000000000000000000000"))
+    assert p.next_command()? == .Some(.ChangeVector(IdCode.from_u64(1581u64), "1"))
+    assert p.next_command()? == .Some(.ChangeVector(IdCode.from_u64(143051u64), "00000"))
+    assert p.next_command()? == .Some(.ChangeVector(IdCode.from_u64(151887u64), "00000000"))
+    assert p.next_command()? == .Some(.Timestamp(5u64))
+    assert p.next_command()? == .Some(.ChangeVector(IdCode.from_u64(1581u64), "0"))
+    assert p.next_command()? == .None
+}
+
+test "var_reference_indices_bitselect_range_and_spaced" {
+    let sample: str = "$$scope module top $$end\n"
+    sample.push("$$var wire 1 ! i_vld [0] $$end\n")
+    sample.push("$$var wire 10 ~ i_data [9:0] $$end\n")
+    sample.push("$$var logic 32 aa axi_addr [ 31 : 0 ] $$end\n")
+    sample.push("$$var reg 4 ab neg_slice [2:-1] $$end\n")
+    sample.push("$$upscope $$end\n")
+    sample.push("$$enddefinitions $$end\n")
+
+    let p: Parser = Parser.new(sample)
+    let h: Header = p.parse_header()?
+    let .Some(v0) = h.find_var(["top", "i_vld"]) else { assert false; return }
+    assert v0.index == .Some(.BitSelect(0i32))
+    let .Some(v1) = h.find_var(["top", "i_data"]) else { assert false; return }
+    assert v1.index == .Some(.Range(9i32, 0i32))
+    let .Some(v2) = h.find_var(["top", "axi_addr"]) else { assert false; return }
+    assert v2.var_type == .Logic
+    assert v2.index == .Some(.Range(31i32, 0i32))
+    let .Some(v3) = h.find_var(["top", "neg_slice"]) else { assert false; return }
+    assert v3.index == .Some(.Range(2i32, -1i32))
+}
+
+test "timescale_compact_spaced_and_multiline" {
+    let s1: str = "$$timescale 10ps $$end\n$$enddefinitions $$end\n"
+    let p1: Parser = Parser.new(s1)
+    assert p1.parse_header()?.timescale == .Some(Timescale { magnitude: 10u32, unit: .PS })
+
+    let s2: str = "$$timescale 1 ns $$end\n$$enddefinitions $$end\n"
+    let p2: Parser = Parser.new(s2)
+    assert p2.parse_header()?.timescale == .Some(Timescale { magnitude: 1u32, unit: .NS })
+
+    let s3: str = "$$timescale\n  100fs\n$$end\n$$enddefinitions $$end\n"
+    let p3: Parser = Parser.new(s3)
+    assert p3.parse_header()?.timescale == .Some(Timescale { magnitude: 100u32, unit: .FS })
+
+    let s4: str = "$$timescale 1 s $$end\n$$enddefinitions $$end\n"
+    let p4: Parser = Parser.new(s4)
+    assert p4.parse_header()?.timescale == .Some(Timescale { magnitude: 1u32, unit: .S })
+}
+
+test "nested_scopes_hierarchy_and_lookups" {
+    let sample: str = "$$scope module tb $$end\n"
+    sample.push("  $$scope interface axi $$end\n")
+    sample.push("    $$var logic 1 ! awvalid $$end\n")
+    sample.push("  $$upscope $$end\n")
+    sample.push("  $$scope module soc $$end\n")
+    sample.push("    $$scope generate gen_core $$end\n")
+    sample.push("      $$scope struct fpu_state $$end\n")
+    sample.push("        $$var real 64 \" acc $$end\n")
+    sample.push("        $$comment inside fpu $$end\n")
+    sample.push("      $$upscope $$end\n")
+    sample.push("    $$upscope $$end\n")
+    sample.push("  $$upscope $$end\n")
+    sample.push("$$upscope $$end\n")
+    sample.push("$$enddefinitions $$end\n")
+
+    let p: Parser = Parser.new(sample)
+    let h: Header = p.parse_header()?
+    assert h.var_count() == 2u64
+
+    let .Some(axi) = h.find_scope(["tb", "axi"]) else { assert false; return }
+    assert axi.scope_type == .Interface
+    let .Some(awv) = axi.find_var("awvalid") else { assert false; return }
+    assert awv.code == IdCode.from_u64(0u64)
+
+    let .Some(fpu) = h.find_scope(["tb", "soc", "gen_core", "fpu_state"]) else { assert false; return }
+    assert fpu.scope_type == .Struct
+    let .Some(acc) = h.find_var(["tb", "soc", "gen_core", "fpu_state", "acc"]) else { assert false; return }
+    assert acc.var_type == .Real
+    assert acc.size == 64u32
+
+    assert h.find_scope([]) is .None
+    assert h.find_var([]) is .None
+    assert h.find_scope(["tb", "missing"]) is .None
+    assert h.find_var(["tb", "soc", "missing"]) is .None
+}
+
+test "vectors_1_to_128_bits_and_case_whitespace" {
+    let bits128: str = "10101010110011001111000000001111xxxxzzzzXXXXZZZZ0101010100110011"
+    bits128.push("11111111000000001010010111000011xzXZ0110100101011010110011000011")
+    let sample: str = "$$enddefinitions $$end\n"
+    sample.push("#0\n")
+    sample.push("0!\n")
+    sample.push("1 !\n")
+    sample.push("X\"\n")
+    sample.push("Z #\n")
+    sample.push("b1 !\n")
+    sample.push("B10xXzZ01 \"\n")
+    sample.push("b 1100 #\n")
+    sample.push("b${bits128} n0\n")
+
+    let p: Parser = Parser.new(sample)
+    let _ = p.parse_header()?
+    assert p.next_command()? == .Some(.Timestamp(0u64))
+    assert p.next_command()? == .Some(.ChangeScalar(IdCode.parse("!")?, .V0))
+    assert p.next_command()? == .Some(.ChangeScalar(IdCode.parse("!")?, .V1))
+    assert p.next_command()? == .Some(.ChangeScalar(IdCode.parse("\"")?, .X))
+    assert p.next_command()? == .Some(.ChangeScalar(IdCode.parse("#")?, .Z))
+    assert p.next_command()? == .Some(.ChangeVector(IdCode.parse("!")?, "1"))
+    assert p.next_command()? == .Some(.ChangeVector(IdCode.parse("\"")?, "10xXzZ01"))
+    assert p.next_command()? == .Some(.ChangeVector(IdCode.parse("#")?, "1100"))
+    let .Some(.ChangeVector(id128, sl128)) = p.next_command()? else { assert false; return }
+    assert id128 == IdCode.parse("n0")?
+    assert sl128.len() == 128u64
+    assert std.bytes.eq(sl128, bits128)
+    assert p.next_command()? == .None
+}
+
+test "real_values_scientific_negative_zero_and_upper" {
+    let sample: str = "$$enddefinitions $$end\n"
+    sample.push("#10\n")
+    sample.push("r0 !\n")
+    sample.push("r-0.0 \"\n")
+    sample.push("r1.5 #\n")
+    sample.push("r-0.25 $$\n")
+    sample.push("R42.125 %\n")
+    sample.push("r1.25e-3 &\n")
+    sample.push("R-6.5E+2 '\n")
+
+    let p: Parser = Parser.new(sample)
+    let _ = p.parse_header()?
+    assert p.next_command()? == .Some(.Timestamp(10u64))
+
+    let .Some(.ChangeReal(id0, v0)) = p.next_command()? else { assert false; return }
+    assert id0 == IdCode.from_u64(0u64) && v0.to_bits() == (0.0f64).to_bits()
+
+    let .Some(.ChangeReal(id1, v1)) = p.next_command()? else { assert false; return }
+    assert id1 == IdCode.from_u64(1u64) && v1.to_bits() == (-0.0f64).to_bits()
+
+    let .Some(.ChangeReal(id2, v2)) = p.next_command()? else { assert false; return }
+    assert id2 == IdCode.from_u64(2u64) && v2 == 1.5
+
+    let .Some(.ChangeReal(id3, v3)) = p.next_command()? else { assert false; return }
+    assert id3 == IdCode.from_u64(3u64) && v3 == -0.25
+
+    let .Some(.ChangeReal(id4, v4)) = p.next_command()? else { assert false; return }
+    assert id4 == IdCode.from_u64(4u64) && v4 == 42.125
+
+    let .Some(.ChangeReal(id5, v5)) = p.next_command()? else { assert false; return }
+    assert id5 == IdCode.from_u64(5u64) && v5 == 0.00125
+
+    let .Some(.ChangeReal(id6, v6)) = p.next_command()? else { assert false; return }
+    assert id6 == IdCode.from_u64(6u64) && v6 == -650.0
+    assert p.next_command()? == .None
+}
+
+test "string_values_and_simulation_commands" {
+    let sample: str = "$$enddefinitions $$end\n"
+    sample.push("$$dumpvars\n")
+    sample.push("sBOOT !\n")
+    sample.push("0\"\n")
+    sample.push("$$end\n")
+    sample.push("#100\n")
+    sample.push("SEXECUTE !\n")
+    sample.push("$$comment mid-sim checkpoint $$end\n")
+    sample.push("$$dumpoff\n")
+    sample.push("x\"\n")
+    sample.push("$$end\n")
+    sample.push("#200\n")
+    sample.push("$$dumpon\n")
+    sample.push("1\"\n")
+    sample.push("$$end\n")
+    sample.push("#300\n")
+    sample.push("$$dumpall\n")
+    sample.push("sDONE !\n")
+    sample.push("1\"\n")
+    sample.push("$$end\n")
+
+    let p: Parser = Parser.new(sample)
+    let _ = p.parse_header()?
+    assert p.next_command()? == .Some(.Begin(.Dumpvars))
+    assert p.next_command()? == .Some(.ChangeString(IdCode.from_u64(0u64), "BOOT"))
+    assert p.next_command()? == .Some(.ChangeScalar(IdCode.from_u64(1u64), .V0))
+    assert p.next_command()? == .Some(.End(.Dumpvars))
+    assert p.next_command()? == .Some(.Timestamp(100u64))
+    assert p.next_command()? == .Some(.ChangeString(IdCode.from_u64(0u64), "EXECUTE"))
+    assert p.next_command()? == .Some(.Comment("mid-sim checkpoint"))
+    assert p.next_command()? == .Some(.Begin(.Dumpoff))
+    assert p.next_command()? == .Some(.ChangeScalar(IdCode.from_u64(1u64), .X))
+    assert p.next_command()? == .Some(.End(.Dumpoff))
+    assert p.next_command()? == .Some(.Timestamp(200u64))
+    assert p.next_command()? == .Some(.Begin(.Dumpon))
+    assert p.next_command()? == .Some(.ChangeScalar(IdCode.from_u64(1u64), .V1))
+    assert p.next_command()? == .Some(.End(.Dumpon))
+    assert p.next_command()? == .Some(.Timestamp(300u64))
+    assert p.next_command()? == .Some(.Begin(.Dumpall))
+    assert p.next_command()? == .Some(.ChangeString(IdCode.from_u64(0u64), "DONE"))
+    assert p.next_command()? == .Some(.ChangeScalar(IdCode.from_u64(1u64), .V1))
+    assert p.next_command()? == .Some(.End(.Dumpall))
+    assert p.next_command()? == .None
+}
+
+test "error_line_numbers_match_upstream" {
+    // Matches rust-vcd test_err_in_header (line 4)
+    let hdr_err: str = "\n        $$timescale 100 ns $$end\n"
+    hdr_err.push("        $$scope module logic $$end\n")
+    hdr_err.push("        $$var invalid 1 $$ x $$end\n")
+    let p1: Parser = Parser.new(hdr_err)
+    let r1: Result<Header, VcdError> = try p1.parse_header()
+    assert r1 == .Err(VcdError.at(4u64, .InvalidVarType))
+
+    // Matches rust-vcd test_err_in_data (line 7)
+    let body_err: str = "\n        $$timescale 100 ns $$end\n"
+    body_err.push("        $$scope module logic $$end\n")
+    body_err.push("        $$var wire 1 $$ x $$end\n")
+    body_err.push("        $$upscope $$end\n")
+    body_err.push("        $$enddefinitions $$end\n")
+    body_err.push("        n$$\n")
+    body_err.push("        x$$\n")
+    let p2: Parser = Parser.new(body_err)
+    let _ = p2.parse_header()?
+    let r2: Result<Option<CommandView>, VcdError> = try p2.next_command()
+    assert r2 == .Err(VcdError.at(7u64, .UnexpectedCharacter { byte: 'n' }))
+}
+
+test "error_syntax_eof_overflow_and_scope_depth_guard" {
+    // Unmatched $end
+    let p_end: Parser = Parser.new("$$end\n")
+    assert (try p_end.next_command()) == .Err(VcdError.at(1u64, .UnmatchedEnd))
+
+    // Unknown $directive
+    let p_unk: Parser = Parser.new("$$mystery $$end\n")
+    assert (try p_unk.next_command()) == .Err(VcdError.at(1u64, .UnknownCommand))
+
+    // Missing $end on $timescale
+    let p_noend: Parser = Parser.new("$$timescale 1 ns bogus\n")
+    assert (try p_noend.next_command()) == .Err(VcdError.at(1u64, .ExpectedEndCommand))
+
+    // Unterminated $comment
+    let p_eof_c: Parser = Parser.new("$$comment no end marker")
+    assert (try p_eof_c.next_command()) == .Err(VcdError.at(1u64, .UnexpectedEof))
+
+    // EOF before $enddefinitions
+    let p_eof_h: Parser = Parser.new("$$timescale 1 ns $$end\n")
+    assert (try p_eof_h.parse_header()) == .Err(VcdError.at(2u64, .UnexpectedEof))
+
+    // Unclosed $scope at $enddefinitions
+    let p_unclosed: Parser = Parser.new("$$scope module a $$end\n$$enddefinitions $$end\n")
+    assert (try p_unclosed.parse_header()) == .Err(VcdError.at(2u64, .UnclosedScope))
+
+    // Unmatched $upscope
+    let p_up: Parser = Parser.new("$$upscope $$end\n$$enddefinitions $$end\n")
+    assert (try p_up.parse_header()) == .Err(VcdError.at(1u64, .UnmatchedUpscope))
+
+    // Scope nesting depth guard (max_depth = 2)
+    let deep: str = "$$scope module a $$end\n$$scope module b $$end\n$$scope module c $$end\n"
+    deep.push("$$upscope $$end\n$$upscope $$end\n$$upscope $$end\n$$enddefinitions $$end\n")
+    let p_deep: Parser = Parser.new(deep)
+    assert (try p_deep.parse_header_with_max_depth(2u64)) == .Err(VcdError.at(3u64, .ScopeTooDeep))
+
+    // Timestamp u64 overflow (> 18446744073709551615)
+    let p_ovf: Parser = Parser.new("#18446744073709551616\n")
+    assert (try p_ovf.next_command()) == .Err(VcdError.at(1u64, .IntegerOverflow))
+    // Exact u64.MAX succeeds!
+    let p_max: Parser = Parser.new("#18446744073709551615\n")
+    assert p_max.next_command()? == .Some(.Timestamp(std.u64.MAX))
+
+    // Bad vector bit
+    let p_badv: Parser = Parser.new("b1020 !\n")
+    assert (try p_badv.next_command()) == .Err(VcdError.at(1u64, .InvalidValueChar { byte: '2' }))
+
+    // Bad float
+    let p_badf: Parser = Parser.new("rnot_a_float !\n")
+    assert (try p_badf.next_command()) == .Err(VcdError.at(1u64, .InvalidFloat))
+
+    // Invalid UTF-8 in $comment and string change
+    let bad_utf8_comment: [u8; 16] = [
+        '$', 'c', 'o', 'm', 'm', 'e', 'n', 't', ' ', 0xFFu8, ' ', '$', 'e', 'n', 'd', '\n',
+    ]
+    let p_utf8c: Parser = Parser.new(bad_utf8_comment)
+    assert (try p_utf8c.next_command()) == .Err(VcdError.at(1u64, .InvalidUtf8))
+
+    let bad_utf8_str: [u8; 6] = ['s', 0xFFu8, 0xFEu8, ' ', '!', '\n']
+    let p_utf8s: Parser = Parser.new(bad_utf8_str)
+    assert (try p_utf8s.next_command()) == .Err(VcdError.at(1u64, .InvalidUtf8))
+}
+
+test "eof_without_trailing_newline_tokens" {
+    let p1: Parser = Parser.new("#42")
+    assert p1.next_command()? == .Some(.Timestamp(42u64))
+    assert p1.next_command()? == .None
+
+    let p2: Parser = Parser.new("1!")
+    assert p2.next_command()? == .Some(.ChangeScalar(IdCode.from_u64(0u64), .V1))
+    assert p2.next_command()? == .None
+
+    let p3: Parser = Parser.new("b1010 n0")
+    assert p3.next_command()? == .Some(.ChangeVector(IdCode.parse("n0")?, "1010"))
+    assert p3.next_command()? == .None
+
+    let p4: Parser = Parser.new("r3.5 !")
+    let .Some(.ChangeReal(id, v)) = p4.next_command()? else { assert false; return }
+    assert id == IdCode.from_u64(0u64) && v == 3.5
+}

@@ -1,0 +1,429 @@
+/// Canonical IEEE 1364-2005 §18.2 VCD writer/encoder over `std.bytes.Bytes`.
+///
+/// Emits well-formed VCD headers (`$date`, `$version`, `$timescale`, `$scope`/`$upscope`,
+/// `$var`, `$comment`, `$enddefinitions`) and value-change streams (`#timestamp`, scalars,
+/// vectors, reals, strings, `$dumpvars`/`$dumpon`/`$dumpoff`/`$dumpall`/`$end`) that
+/// round-trip cleanly through `Parser`.
+namespace vcd_waveform
+
+/// Buffered VCD encoder writing canonical ASCII into a reusable `std.bytes.Bytes`.
+pub struct VcdWriter {
+    priv buf: std.bytes.Bytes
+    priv next_id: IdCode
+    priv scope_depth: u64
+}
+
+/// Create a new empty `VcdWriter`.
+pub fn VcdWriter.new() -> VcdWriter {
+    VcdWriter {
+        buf: std.bytes.Bytes.new(),
+        next_id: IdCode.first(),
+        scope_depth: 0u64,
+    }
+}
+
+/// Create a new `VcdWriter` with pre-allocated output capacity in bytes.
+pub fn VcdWriter.with_capacity(cap: u64) -> VcdWriter {
+    VcdWriter {
+        buf: std.bytes.Bytes.with_capacity(cap),
+        next_id: IdCode.first(),
+        scope_depth: 0u64,
+    }
+}
+
+/// Reset the writer buffer and internal state while retaining allocated capacity.
+pub fn VcdWriter.clear(mut w: VcdWriter) {
+    w.buf.clear()
+    w.next_id = IdCode.first()
+    w.scope_depth = 0u64
+}
+
+/// Current number of encoded bytes in the buffer.
+@inline(always)
+pub fn VcdWriter.len(w: VcdWriter) -> u64 {
+    w.buf.len()
+}
+
+/// Return whether the output buffer is empty.
+@inline(always)
+pub fn VcdWriter.is_empty(w: VcdWriter) -> bool {
+    w.buf.is_empty()
+}
+
+/// Return the current open `$scope` nesting depth.
+@inline(always)
+pub fn VcdWriter.scope_depth(w: VcdWriter) -> u64 {
+    w.scope_depth
+}
+
+/// Borrow the encoded VCD bytes without copying.
+@inline(always)
+pub fn VcdWriter.as_bytes(w: VcdWriter) -> [u8] {
+    w.buf.view_of()
+}
+
+/// Validate and copy the encoded VCD bytes into an owned UTF-8 `str`.
+pub fn VcdWriter.to_str(w: VcdWriter) -> str fails { std.Malformed } {
+    w.buf.to_str()?
+}
+
+/// Consume the writer and return its underlying `std.bytes.Bytes` without copying.
+pub fn VcdWriter.into_bytes(move w: VcdWriter) -> std.bytes.Bytes {
+    match move w {
+        VcdWriter { buf, .. } => move buf,
+    }
+}
+
+/// Consume the writer and return its encoded bytes as a `Vec<u8>` without copying.
+pub fn VcdWriter.into_vec(move w: VcdWriter) -> Vec<u8> {
+    w.into_bytes().into_vec()
+}
+
+// ---------------------------------------------------------------------------
+// Header Directives
+// ---------------------------------------------------------------------------
+
+/// Emit a `$date ... $end` header directive.
+pub fn VcdWriter.date(mut w: VcdWriter, text: str) {
+    w.buf.push_str("$$date\n    ")
+    w.buf.push_str(text)
+    w.buf.push_str("\n$$end\n")
+}
+
+/// Emit a `$version ... $end` header directive.
+pub fn VcdWriter.version(mut w: VcdWriter, text: str) {
+    w.buf.push_str("$$version\n    ")
+    w.buf.push_str(text)
+    w.buf.push_str("\n$$end\n")
+}
+
+/// Emit a `$comment ... $end` directive (valid in header or body).
+pub fn VcdWriter.comment(mut w: VcdWriter, text: str) {
+    w.buf.push_str("$$comment\n    ")
+    w.buf.push_str(text)
+    w.buf.push_str("\n$$end\n")
+}
+
+/// Emit a `$comment ... $end` directive from raw UTF-8 bytes.
+pub fn VcdWriter.comment_bytes(mut w: VcdWriter, text: [u8]) {
+    w.buf.push_str("$$comment\n    ")
+    w.buf.push_bytes(text)
+    w.buf.push_str("\n$$end\n")
+}
+
+/// Emit a `$timescale <magnitude> <unit> $end` directive.
+pub fn VcdWriter.timescale(mut w: VcdWriter, magnitude: u32, unit: TimescaleUnit) {
+    w.buf.push_str("$$timescale ")
+    w.buf.push_u64(magnitude.to_u64())
+    w.buf.push_byte(' ')
+    w.buf.push_str(unit.as_str())
+    w.buf.push_str(" $$end\n")
+}
+
+/// Emit a `$scope <scope_type> <identifier> $end` directive and increment nesting depth.
+pub fn VcdWriter.scope_def(mut w: VcdWriter, scope_type: ScopeType, identifier: str) {
+    w.scope_depth += 1u64
+    w.buf.push_str("$$scope ")
+    w.buf.push_str(scope_type.as_str())
+    w.buf.push_byte(' ')
+    w.buf.push_str(identifier)
+    w.buf.push_str(" $$end\n")
+}
+
+/// Convenience helper: emit `$scope module <identifier> $end`.
+pub fn VcdWriter.add_module(mut w: VcdWriter, identifier: str) {
+    w.scope_def(.Module, identifier)
+}
+
+/// Emit an `$upscope $end` directive and decrement nesting depth.
+/// Fails with `UnmatchedUpscope` if no scope is open.
+pub fn VcdWriter.upscope(mut w: VcdWriter) fails { VcdError } {
+    if w.scope_depth == 0u64 {
+        fail VcdError.new(.UnmatchedUpscope)
+    }
+    w.scope_depth -= 1u64
+    w.buf.push_str("$$upscope $$end\n")
+}
+
+/// Emit a `$var` directive with an explicit `IdCode`.
+pub fn VcdWriter.var_def(
+    mut w: VcdWriter,
+    var_type: VarType,
+    size: u32,
+    id: IdCode,
+    reference: str,
+    index: Option<ReferenceIndex>,
+) {
+    if id.raw >= w.next_id.raw && id.raw < std.u64.MAX {
+        w.next_id = IdCode { raw: id.raw + 1u64 }
+    }
+    w.buf.push_str("$$var ")
+    w.buf.push_str(var_type.as_str())
+    w.buf.push_byte(' ')
+    w.buf.push_u64(size.to_u64())
+    w.buf.push_byte(' ')
+    id.write_to(mut w.buf)
+    w.buf.push_byte(' ')
+    w.buf.push_str(reference)
+    if index is .Some(idx) {
+        w.buf.push_byte(' ')
+        idx.write_to(mut w.buf)
+    }
+    w.buf.push_str(" $$end\n")
+}
+
+/// Emit a `$var` directive assigning the next sequential `IdCode` and returning it.
+pub fn VcdWriter.add_var(
+    mut w: VcdWriter,
+    var_type: VarType,
+    size: u32,
+    reference: str,
+    index: Option<ReferenceIndex>,
+) -> IdCode {
+    let id: IdCode = w.next_id
+    w.var_def(var_type, size, id, reference, index)
+    id
+}
+
+/// Convenience helper: emit a `$var wire` with the next available `IdCode`.
+pub fn VcdWriter.add_wire(mut w: VcdWriter, size: u32, reference: str) -> IdCode {
+    w.add_var(.Wire, size, reference, .None)
+}
+
+/// Emit a `$var` directive from a parsed `Var`.
+pub fn VcdWriter.var(mut w: VcdWriter, v: Var) {
+    w.var_def(v.var_type, v.size, v.code, v.reference, v.index)
+}
+
+priv fn write_scope_items(mut w: VcdWriter, items: [ScopeItem], depth: u64) fails { VcdError } {
+    if depth > MAX_SCOPE_DEPTH {
+        fail VcdError.new(.ScopeTooDeep)
+    }
+    let i: u64 = 0u64
+    let n: u64 = items.len()
+    while i < n {
+        match items[i] {
+            .Var(v) => w.var(v),
+            .Scope(sc) => {
+                w.scope_def(sc.scope_type, sc.identifier)
+                write_scope_items(mut w, sc.items.view_of(), depth + 1u64)?
+                w.upscope()?
+            },
+            .Comment(c) => w.comment(c),
+        }
+        i += 1u64
+    }
+}
+
+/// Emit a complete `$scope ... $upscope` subtree from a `Scope`.
+pub fn VcdWriter.scope(mut w: VcdWriter, s: Scope) fails { VcdError } {
+    w.scope_def(s.scope_type, s.identifier)
+    write_scope_items(mut w, s.items.view_of(), 1u64)?
+    w.upscope()?
+}
+
+/// Emit an `$enddefinitions $end` directive closing the header section.
+/// Fails with `UnclosedScope` if any `$scope` has not been closed with `$upscope`.
+pub fn VcdWriter.enddefinitions(mut w: VcdWriter) fails { VcdError } {
+    if w.scope_depth != 0u64 {
+        fail VcdError.new(.UnclosedScope)
+    }
+    w.buf.push_str("$$enddefinitions $$end\n")
+}
+
+/// Emit a complete `Header` (metadata, scopes, variables, comments, and `$enddefinitions`).
+pub fn VcdWriter.header(mut w: VcdWriter, h: Header) fails { VcdError } {
+    if h.date is .Some(d) {
+        w.date(d)
+    }
+    if h.version is .Some(v) {
+        w.version(v)
+    }
+    if h.timescale is .Some(ts) {
+        w.timescale(ts.magnitude, ts.unit)
+    }
+    write_scope_items(mut w, h.items.view_of(), 0u64)?
+    w.enddefinitions()?
+}
+
+// ---------------------------------------------------------------------------
+// Value Changes & Simulation Commands
+// ---------------------------------------------------------------------------
+
+/// Emit a `#<ts>` simulation timestamp.
+@inline
+pub fn VcdWriter.timestamp(mut w: VcdWriter, ts: u64) {
+    w.buf.push_byte('#')
+    w.buf.push_u64(ts)
+    w.buf.push_byte('\n')
+}
+
+/// Emit a scalar value change (`0!`, `1!`, `x!`, `z!`).
+@inline
+pub fn VcdWriter.change_scalar(mut w: VcdWriter, id: IdCode, val: Value) {
+    w.buf.push_byte(val.to_byte())
+    id.write_to(mut w.buf)
+    w.buf.push_byte('\n')
+}
+
+/// Emit a boolean scalar value change (`false` -> `'0'`, `true` -> `'1'`).
+@inline
+pub fn VcdWriter.change_scalar_bool(mut w: VcdWriter, id: IdCode, val: bool) {
+    w.change_scalar(id, Value.from_bool(val))
+}
+
+/// Emit a vector value change (`b<bits> <id>`) from a slice of `Value`s.
+pub fn VcdWriter.change_vector(mut w: VcdWriter, id: IdCode, values: [Value]) {
+    w.buf.push_byte('b')
+    let n: u64 = values.len()
+    if n == 0u64 {
+        w.buf.push_byte('0')
+    } else {
+        let i: u64 = 0u64
+        while i < n {
+            w.buf.push_byte(values[i].to_byte())
+            i += 1u64
+        }
+    }
+    w.buf.push_byte(' ')
+    id.write_to(mut w.buf)
+    w.buf.push_byte('\n')
+}
+
+/// Emit a vector value change (`b<bits> <id>`) from raw ASCII bit bytes, validating each byte.
+pub fn VcdWriter.change_vector_bytes(mut w: VcdWriter, id: IdCode, bits: [u8]) fails { VcdError } {
+    let n: u64 = bits.len()
+    if n == 0u64 {
+        fail VcdError.new(.EmptyVector)
+    }
+    let i: u64 = 0u64
+    while i < n {
+        if VALUE_LUT[bits[i].to_u64()] >= 4u8 {
+            fail VcdError.new(.InvalidValueChar { byte: bits[i] })
+        }
+        i += 1u64
+    }
+    w.buf.push_byte('b')
+    w.buf.push_bytes(bits)
+    w.buf.push_byte(' ')
+    id.write_to(mut w.buf)
+    w.buf.push_byte('\n')
+}
+
+/// Emit a vector value change (`b<bits> <id>`) for an unsigned integer `val` of `width` bits
+/// (`1..=64`), emitting `width` binary digits MSB-first.
+pub fn VcdWriter.change_vector_u64(mut w: VcdWriter, id: IdCode, val: u64, width: u32) {
+    let wbits: u64 = if width == 0u32 {
+        1u64
+    } else if width > 64u32 {
+        64u64
+    } else {
+        width.to_u64()
+    }
+    let tmp: [u8; 64] = [0u8; 64]
+    let i: u64 = 0u64
+    while i < wbits {
+        let shift: u64 = wbits - 1u64 - i
+        tmp[i] = if ((val >> shift) & 1u64) != 0u64 { '1' } else { '0' }
+        i += 1u64
+    }
+    w.buf.push_byte('b')
+    w.buf.push_bytes(tmp[0u64..wbits])
+    w.buf.push_byte(' ')
+    id.write_to(mut w.buf)
+    w.buf.push_byte('\n')
+}
+
+/// Emit a real value change (`r<float> <id>`) using shortest exact IEEE-754 decimal formatting.
+pub fn VcdWriter.change_real(mut w: VcdWriter, id: IdCode, val: f64) {
+    let s: str = ""
+    std.text.push_f64_shortest_compact(mut s, val)
+    w.buf.push_byte('r')
+    w.buf.push_str(s)
+    w.buf.push_byte(' ')
+    id.write_to(mut w.buf)
+    w.buf.push_byte('\n')
+}
+
+/// Emit a string value change (`s<str> <id>`, GTKWave / Verilator extension).
+pub fn VcdWriter.change_string(mut w: VcdWriter, id: IdCode, val: str) {
+    w.buf.push_byte('s')
+    w.buf.push_str(val)
+    w.buf.push_byte(' ')
+    id.write_to(mut w.buf)
+    w.buf.push_byte('\n')
+}
+
+/// Emit a string value change from raw UTF-8 bytes.
+pub fn VcdWriter.change_string_bytes(mut w: VcdWriter, id: IdCode, val: [u8]) {
+    w.buf.push_byte('s')
+    w.buf.push_bytes(val)
+    w.buf.push_byte(' ')
+    id.write_to(mut w.buf)
+    w.buf.push_byte('\n')
+}
+
+/// Emit the opening of a simulation command (`$dumpvars`, `$dumpon`, `$dumpoff`, `$dumpall`).
+pub fn VcdWriter.begin(mut w: VcdWriter, cmd: SimulationCommand) {
+    w.buf.push_byte('$')
+    w.buf.push_str(cmd.as_str())
+    w.buf.push_byte('\n')
+}
+
+/// Emit `$end` to close an active simulation command block.
+pub fn VcdWriter.end(mut w: VcdWriter) {
+    w.buf.push_str("$$end\n")
+}
+
+/// Re-emit any streamed `CommandView` back into canonical VCD text.
+pub fn VcdWriter.command_view(mut w: VcdWriter, cmd: CommandView) fails { VcdError } {
+    match cmd {
+        .Comment(c) => w.comment_bytes(c),
+        .Date(d) => {
+            w.buf.push_str("$$date\n    ")
+            w.buf.push_bytes(d)
+            w.buf.push_str("\n$$end\n")
+        },
+        .Version(v) => {
+            w.buf.push_str("$$version\n    ")
+            w.buf.push_bytes(v)
+            w.buf.push_str("\n$$end\n")
+        },
+        .Timescale(ts) => w.timescale(ts.magnitude, ts.unit),
+        .ScopeDef { scope_type, identifier } => {
+            w.scope_depth += 1u64
+            w.buf.push_str("$$scope ")
+            w.buf.push_str(scope_type.as_str())
+            w.buf.push_byte(' ')
+            w.buf.push_bytes(identifier)
+            w.buf.push_str(" $$end\n")
+        },
+        .Upscope => w.upscope()?,
+        .VarDef { var_type, size, code, reference, index } => {
+            if code.raw >= w.next_id.raw && code.raw < std.u64.MAX {
+                w.next_id = IdCode { raw: code.raw + 1u64 }
+            }
+            w.buf.push_str("$$var ")
+            w.buf.push_str(var_type.as_str())
+            w.buf.push_byte(' ')
+            w.buf.push_u64(size.to_u64())
+            w.buf.push_byte(' ')
+            code.write_to(mut w.buf)
+            w.buf.push_byte(' ')
+            w.buf.push_bytes(reference)
+            if index is .Some(idx) {
+                w.buf.push_byte(' ')
+                idx.write_to(mut w.buf)
+            }
+            w.buf.push_str(" $$end\n")
+        },
+        .Enddefinitions => w.enddefinitions()?,
+        .Timestamp(ts) => w.timestamp(ts),
+        .ChangeScalar(id, val) => w.change_scalar(id, val),
+        .ChangeVector(id, bits) => w.change_vector_bytes(id, bits)?,
+        .ChangeReal(id, val) => w.change_real(id, val),
+        .ChangeString(id, s) => w.change_string_bytes(id, s),
+        .Begin(sc) => w.begin(sc),
+        .End(_) => w.end(),
+    }
+}

@@ -1,0 +1,778 @@
+/// Zero-allocation streaming parser for IEEE 1364-2005 §18.2 VCD waveforms.
+///
+/// - `Parser` is a `@derive(Copy)` byte-slice cursor (`pos`, `line`, active simulation command).
+/// - `Parser.next_command` streams every VCD command (`Timestamp`, `ChangeScalar`,
+///   `ChangeVector`, `ChangeReal`, `ChangeString`, `Begin`, `End`, `Comment`, and header
+///   directives) as a `@derive(Copy)` `CommandView` borrowing slices directly from the input
+///   with **zero heap allocations** (proved under `@budget(max_heap_allocs: 0)`).
+/// - `Parser.parse_header` builds the owned hierarchical `Header` / `Scope` / `Var` model
+///   iteratively with an explicit nesting-depth guard (`MAX_SCOPE_DEPTH`).
+namespace vcd_waveform
+
+/// Zero-copy view of a single parsed VCD command.
+///
+/// All byte-slice payloads (`[u8]`) borrow directly from the `Parser`'s input slice without
+/// copying or allocating. Finish using a returned `CommandView` before the next mutating call
+/// on the `Parser`.
+@derive(Copy, Eq)
+pub enum CommandView {
+    /// `$comment ... $end` trimmed UTF-8 bytes.
+    Comment([u8])
+    /// `$date ... $end` trimmed UTF-8 bytes.
+    Date([u8])
+    /// `$version ... $end` trimmed UTF-8 bytes.
+    Version([u8])
+    /// `$timescale <magnitude> <unit> $end`.
+    Timescale(Timescale)
+    /// `$scope <scope_type> <identifier> $end`.
+    ScopeDef { pub scope_type: ScopeType, pub identifier: [u8] }
+    /// `$upscope $end`.
+    Upscope
+    /// `$var <var_type> <size> <code> <reference> [<index>] $end`.
+    VarDef {
+        pub var_type: VarType
+        pub size: u32
+        pub code: IdCode
+        pub reference: [u8]
+        pub index: Option<ReferenceIndex>
+    }
+    /// `$enddefinitions $end`.
+    Enddefinitions
+    /// `#<timestamp>` simulation time advance.
+    Timestamp(u64)
+    /// `<0|1|x|X|z|Z><id>` scalar value change.
+    ChangeScalar(IdCode, Value)
+    /// `b<bits> <id>` vector value change with zero-copy slice of validated ASCII bit bytes.
+    ChangeVector(IdCode, [u8])
+    /// `r<float> <id>` IEEE-754 double-precision real value change.
+    ChangeReal(IdCode, f64)
+    /// `s<str> <id>` string value change (GTKWave / Verilator extension) with validated UTF-8 slice.
+    ChangeString(IdCode, [u8])
+    /// Opening of a simulation command (`$dumpvars`, `$dumpon`, `$dumpoff`, `$dumpall`).
+    Begin(SimulationCommand)
+    /// Closing `$end` of the matching simulation command.
+    End(SimulationCommand)
+}
+
+/// Zero-allocation streaming cursor over a VCD byte slice (`[u8]`).
+@derive(Copy)
+pub struct Parser {
+    priv bytes: [u8]
+    priv pos: u64
+    priv line: u64
+    priv sim_cmd: Option<SimulationCommand>
+}
+
+/// Construct a new `Parser` starting at byte offset `0` and line `1`.
+@inline(always)
+pub fn Parser.new(bytes: [u8]) -> Parser {
+    Parser {
+        bytes,
+        pos: 0u64,
+        line: 1u64,
+        sim_cmd: .None,
+    }
+}
+
+/// Current byte offset in the underlying input slice.
+@inline(always)
+pub fn Parser.pos(p: Parser) -> u64 {
+    p.pos
+}
+
+/// Current 1-indexed source line number.
+@inline(always)
+pub fn Parser.line(p: Parser) -> u64 {
+    p.line
+}
+
+/// Number of unread bytes remaining in the underlying slice.
+@inline(always)
+pub fn Parser.remaining(p: Parser) -> u64 {
+    let n: u64 = p.bytes.len()
+    if p.pos >= n { 0u64 } else { n - p.pos }
+}
+
+/// True if the cursor has reached the end of the input slice.
+@inline(always)
+pub fn Parser.is_eof(p: Parser) -> bool {
+    p.pos >= p.bytes.len()
+}
+
+/// Borrow the full underlying input slice.
+@inline(always)
+pub fn Parser.input(p: Parser) -> [u8] {
+    p.bytes
+}
+
+// ---------------------------------------------------------------------------
+// Internal Zero-Alloc Primitives
+// ---------------------------------------------------------------------------
+
+@inline(always)
+priv fn is_ws(b: u8) -> bool {
+    b == ' ' || b == '\n' || b == '\r' || b == '\t'
+}
+
+@inline(always)
+priv fn tag_to_value(tag: u8) -> Value {
+    match tag {
+        0u8 => .V0,
+        1u8 => .V1,
+        2u8 => .X,
+        _ => .Z,
+    }
+}
+
+@inline
+priv fn skip_ws(mut p: Parser) {
+    let bytes: [u8] = p.bytes
+    let n: u64 = bytes.len()
+    let pos: u64 = p.pos
+    let line: u64 = p.line
+    while pos < n {
+        let b: u8 = bytes[pos]
+        if b == '\n' {
+            line += 1u64
+            pos += 1u64
+        } else if b == ' ' || b == '\r' || b == '\t' {
+            pos += 1u64
+        } else {
+            break
+        }
+    }
+    p.pos = pos
+    p.line = line
+}
+
+@inline
+priv fn read_token_range(mut p: Parser) -> (u64, u64, u64) fails { VcdError } {
+    skip_ws(mut p)
+    let bytes: [u8] = p.bytes
+    let n: u64 = bytes.len()
+    let start: u64 = p.pos
+    let tok_line: u64 = p.line
+    if start >= n {
+        fail VcdError.at(tok_line, .UnexpectedEof)
+    }
+    let pos: u64 = start
+    while pos < n && !is_ws(bytes[pos]) {
+        pos += 1u64
+    }
+    p.pos = pos
+    (start, pos, tok_line)
+}
+
+@inline
+priv fn read_id_code(mut p: Parser) -> IdCode fails { VcdError } {
+    let (start, end, tok_line): (u64, u64, u64) = read_token_range(mut p)?
+    let bytes: [u8] = p.bytes
+    let len: u64 = end - start
+    // Fast paths for 1-char and 2-char IDs
+    if len == 1u64 {
+        let b0: u8 = bytes[start]
+        if b0 < ID_CHAR_MIN || b0 > ID_CHAR_MAX {
+            fail VcdError.at(tok_line, .InvalidIdCodeChar { byte: b0 })
+        }
+        return IdCode { raw: (b0 - ID_CHAR_MIN).to_u64() }
+    }
+    if len == 2u64 {
+        let b0: u8 = bytes[start]
+        let b1: u8 = bytes[start + 1u64]
+        if b1 < ID_CHAR_MIN || b1 > ID_CHAR_MAX {
+            fail VcdError.at(tok_line, .InvalidIdCodeChar { byte: b1 })
+        }
+        if b0 < ID_CHAR_MIN || b0 > ID_CHAR_MAX {
+            fail VcdError.at(tok_line, .InvalidIdCodeChar { byte: b0 })
+        }
+        let raw: u64 = ((b1 - ID_CHAR_MIN).to_u64() + 1u64) * NUM_ID_CHARS + (b0 - ID_CHAR_MIN).to_u64()
+        return IdCode { raw }
+    }
+    IdCode.parse_bytes(bytes[start..end]) catch {
+        VcdError { kind, .. } => fail VcdError.at(tok_line, kind),
+    }
+}
+
+@inline
+priv fn parse_u32_decimal(bytes: [u8], line: u64) -> u32 fails { VcdError } {
+    let n: u64 = bytes.len()
+    if n == 0u64 {
+        fail VcdError.at(line, .InvalidInteger)
+    }
+    let acc: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = bytes[i]
+        if b < '0' || b > '9' {
+            fail VcdError.at(line, .InvalidInteger)
+        }
+        acc = acc * 10u64 + (b - '0').to_u64()
+        if acc > std.u32.MAX.to_u64() {
+            fail VcdError.at(line, .IntegerOverflow)
+        }
+        i += 1u64
+    }
+    acc.to_u32()
+}
+
+@cold
+priv fn expect_end_token(mut p: Parser) fails { VcdError } {
+    let (start, end, tok_line): (u64, u64, u64) = read_token_range(mut p)?
+    if !std.bytes.eq(p.bytes[start..end], "$$end") {
+        fail VcdError.at(tok_line, .ExpectedEndCommand)
+    }
+}
+
+@cold
+priv fn count_newlines(bytes: [u8], from: u64, to: u64) -> u64 {
+    let count: u64 = 0u64
+    let at: u64 = from
+    while at < to {
+        let hit: u64 = std.bytes.find_byte(bytes, at, to, '\n')
+        if hit >= to {
+            break
+        }
+        count += 1u64
+        at = hit + 1u64
+    }
+    count
+}
+
+@cold
+priv fn read_block_until_end(mut p: Parser, cmd_line: u64) -> [u8] fails { VcdError } {
+    let bytes: [u8] = p.bytes
+    let n: u64 = bytes.len()
+    let start: u64 = p.pos
+    let end_idx: u64 = std.bytes.find(bytes, start, n, "$$end")
+    if end_idx >= n {
+        fail VcdError.at(cmd_line, .UnexpectedEof)
+    }
+    let raw: [u8] = bytes[start..end_idx]
+    std.bytes.validate_utf8(raw) catch {
+        std.Malformed { .. } => fail VcdError.at(cmd_line, .InvalidUtf8),
+    }
+    p.line += count_newlines(bytes, start, end_idx)
+    p.pos = end_idx + 4u64
+
+    let trim_lo: u64 = start
+    let trim_hi: u64 = end_idx
+    while trim_lo < trim_hi && is_ws(bytes[trim_lo]) {
+        trim_lo += 1u64
+    }
+    while trim_hi > trim_lo && is_ws(bytes[trim_hi - 1u64]) {
+        trim_hi -= 1u64
+    }
+    bytes[trim_lo..trim_hi]
+}
+
+@cold
+priv fn parse_timescale_command(mut p: Parser) -> CommandView fails { VcdError } {
+    let (s0, e0, line0): (u64, u64, u64) = read_token_range(mut p)?
+    let split: u64 = 0u64
+    let tlen: u64 = e0 - s0
+    while split < tlen && p.bytes[s0 + split] >= '0' && p.bytes[s0 + split] <= '9' {
+        split += 1u64
+    }
+    if split == 0u64 {
+        fail VcdError.at(line0, .InvalidInteger)
+    }
+    let magnitude: u32 = parse_u32_decimal(p.bytes[s0..s0 + split], line0)?
+    let unit: TimescaleUnit = if split < tlen {
+        TimescaleUnit.parse_bytes(p.bytes[s0 + split..e0]) catch {
+            VcdError { kind, .. } => fail VcdError.at(line0, kind),
+        }
+    } else {
+        let (s1, e1, line1): (u64, u64, u64) = read_token_range(mut p)?
+        TimescaleUnit.parse_bytes(p.bytes[s1..e1]) catch {
+            VcdError { kind, .. } => fail VcdError.at(line1, kind),
+        }
+    }
+    expect_end_token(mut p)?
+    .Timescale(Timescale { magnitude, unit })
+}
+
+@cold
+priv fn parse_var_command(mut p: Parser) -> CommandView fails { VcdError } {
+    let (vt_s, vt_e, vt_line): (u64, u64, u64) = read_token_range(mut p)?
+    let var_type: VarType = VarType.parse_bytes(p.bytes[vt_s..vt_e]) catch {
+        VcdError { kind, .. } => fail VcdError.at(vt_line, kind),
+    }
+
+    let (sz_s, sz_e, sz_line): (u64, u64, u64) = read_token_range(mut p)?
+    let size: u32 = parse_u32_decimal(p.bytes[sz_s..sz_e], sz_line)?
+
+    let code: IdCode = read_id_code(mut p)?
+
+    let (ref_s, ref_e, ref_line): (u64, u64, u64) = read_token_range(mut p)?
+    std.bytes.validate_utf8(p.bytes[ref_s..ref_e]) catch {
+        std.Malformed { .. } => fail VcdError.at(ref_line, .InvalidUtf8),
+    }
+
+    let (tk_s, tk_e, tk_line): (u64, u64, u64) = read_token_range(mut p)?
+    let tk_len: u64 = tk_e - tk_s
+    let index: Option<ReferenceIndex> = if tk_len > 0u64 && p.bytes[tk_s] == '[' {
+        let idx_end: u64 = tk_e
+        if p.bytes[tk_e - 1u64] != ']' {
+            // Tolerate interior spaces inside `[ 7 : 0 ]` without allocating
+            let n: u64 = p.bytes.len()
+            let scan: u64 = tk_e
+            let found_close: bool = false
+            while scan < n {
+                let b: u8 = p.bytes[scan]
+                if b == ']' {
+                    idx_end = scan + 1u64
+                    p.pos = idx_end
+                    found_close = true
+                    break
+                }
+                if b == '$' {
+                    fail VcdError.at(tk_line, .InvalidReferenceIndex)
+                }
+                if b == '\n' {
+                    p.line += 1u64
+                }
+                scan += 1u64
+            }
+            if !found_close {
+                fail VcdError.at(tk_line, .InvalidReferenceIndex)
+            }
+        }
+        let parsed: ReferenceIndex = ReferenceIndex.parse_bytes(p.bytes[tk_s..idx_end]) catch {
+            VcdError { kind, .. } => fail VcdError.at(tk_line, kind),
+        }
+        expect_end_token(mut p)?
+        .Some(parsed)
+    } else {
+        if !std.bytes.eq(p.bytes[tk_s..tk_e], "$$end") {
+            fail VcdError.at(tk_line, .ExpectedEndCommand)
+        }
+        .None
+    }
+
+    .VarDef { var_type, size, code, reference: p.bytes[ref_s..ref_e], index }
+}
+
+@cold
+priv fn parse_dollar_command(mut p: Parser, cmd_line: u64) -> CommandView fails { VcdError } {
+    if p.pos >= p.bytes.len() {
+        fail VcdError.at(cmd_line, .UnexpectedEof)
+    }
+    // Note: `$` was just consumed; keyword immediately follows (or whitespace before keyword as in rust-vcd).
+    let (kw_s, kw_e, kw_line): (u64, u64, u64) = read_token_range(mut p)?
+    let c0: u8 = p.bytes[kw_s]
+
+    if c0 == 'e' {
+        if std.bytes.eq(p.bytes[kw_s..kw_e], "end") {
+            match p.sim_cmd {
+                .Some(sc) => {
+                    p.sim_cmd = .None
+                    return .End(sc)
+                },
+                .None => fail VcdError.at(kw_line, .UnmatchedEnd),
+            }
+        }
+        if std.bytes.eq(p.bytes[kw_s..kw_e], "enddefinitions") {
+            expect_end_token(mut p)?
+            return .Enddefinitions
+        }
+    } else if c0 == 'd' {
+        if std.bytes.eq(p.bytes[kw_s..kw_e], "dumpvars") {
+            p.sim_cmd = .Some(.Dumpvars)
+            return .Begin(.Dumpvars)
+        }
+        if std.bytes.eq(p.bytes[kw_s..kw_e], "dumpon") {
+            p.sim_cmd = .Some(.Dumpon)
+            return .Begin(.Dumpon)
+        }
+        if std.bytes.eq(p.bytes[kw_s..kw_e], "dumpoff") {
+            p.sim_cmd = .Some(.Dumpoff)
+            return .Begin(.Dumpoff)
+        }
+        if std.bytes.eq(p.bytes[kw_s..kw_e], "dumpall") {
+            p.sim_cmd = .Some(.Dumpall)
+            return .Begin(.Dumpall)
+        }
+        if std.bytes.eq(p.bytes[kw_s..kw_e], "date") {
+            let text: [u8] = read_block_until_end(mut p, kw_line)?
+            return .Date(text)
+        }
+    } else if c0 == 'v' {
+        if std.bytes.eq(p.bytes[kw_s..kw_e], "var") {
+            return parse_var_command(mut p)?
+        }
+        if std.bytes.eq(p.bytes[kw_s..kw_e], "version") {
+            let text: [u8] = read_block_until_end(mut p, kw_line)?
+            return .Version(text)
+        }
+    } else if c0 == 's' {
+        if std.bytes.eq(p.bytes[kw_s..kw_e], "scope") {
+            let (st_s, st_e, st_line): (u64, u64, u64) = read_token_range(mut p)?
+            let scope_type: ScopeType = ScopeType.parse_bytes(p.bytes[st_s..st_e]) catch {
+                VcdError { kind, .. } => fail VcdError.at(st_line, kind),
+            }
+            let (id_s, id_e, id_line): (u64, u64, u64) = read_token_range(mut p)?
+            std.bytes.validate_utf8(p.bytes[id_s..id_e]) catch {
+                std.Malformed { .. } => fail VcdError.at(id_line, .InvalidUtf8),
+            }
+            expect_end_token(mut p)?
+            return .ScopeDef { scope_type, identifier: p.bytes[id_s..id_e] }
+        }
+    } else if c0 == 'u' {
+        if std.bytes.eq(p.bytes[kw_s..kw_e], "upscope") {
+            expect_end_token(mut p)?
+            return .Upscope
+        }
+    } else if c0 == 't' {
+        if std.bytes.eq(p.bytes[kw_s..kw_e], "timescale") {
+            return parse_timescale_command(mut p)?
+        }
+    } else if c0 == 'c' {
+        if std.bytes.eq(p.bytes[kw_s..kw_e], "comment") {
+            let text: [u8] = read_block_until_end(mut p, kw_line)?
+            return .Comment(text)
+        }
+    }
+
+    fail VcdError.at(kw_line, .UnknownCommand)
+}
+
+@cold
+priv fn parse_real_command(mut p: Parser) -> CommandView fails { VcdError } {
+    let (s, e, tok_line): (u64, u64, u64) = read_token_range(mut p)?
+    let val: f64 = std.num.parse_f64_bytes(p.bytes[s..e]) catch {
+        std.Malformed { .. } => fail VcdError.at(tok_line, .InvalidFloat),
+    }
+    let id: IdCode = read_id_code(mut p)?
+    .ChangeReal(id, val)
+}
+
+@cold
+priv fn parse_string_command(mut p: Parser) -> CommandView fails { VcdError } {
+    let (s, e, tok_line): (u64, u64, u64) = read_token_range(mut p)?
+    std.bytes.validate_utf8(p.bytes[s..e]) catch {
+        std.Malformed { .. } => fail VcdError.at(tok_line, .InvalidUtf8),
+    }
+    let id: IdCode = read_id_code(mut p)?
+    .ChangeString(id, p.bytes[s..e])
+}
+
+// ---------------------------------------------------------------------------
+// Hot Streaming Entry Point (Zero Heap Allocations)
+// ---------------------------------------------------------------------------
+
+/// Parse the next VCD command from `p` with zero heap allocations, returning `.None` at EOF.
+///
+/// Optimized fast paths handle scalar changes (`[01xXzZ]<id>`), vector changes (`[bB]<bits> <id>`),
+/// timestamps (`#<u64>`), real changes (`[rR]<float> <id>`), string changes (`[sS]<str> <id>`),
+/// and simulation / header `$`-directives.
+@inline
+pub fn Parser.next_command(mut p: Parser) -> Option<CommandView> fails { VcdError } {
+    let bytes: [u8] = p.bytes
+    let n: u64 = bytes.len()
+    let pos: u64 = p.pos
+    let line: u64 = p.line
+
+    // Skip leading ASCII whitespace
+    while pos < n {
+        let b: u8 = bytes[pos]
+        if b == '\n' {
+            line += 1u64
+            pos += 1u64
+        } else if b == ' ' || b == '\r' || b == '\t' {
+            pos += 1u64
+        } else {
+            break
+        }
+    }
+    if pos >= n {
+        p.pos = pos
+        p.line = line
+        return .None
+    }
+
+    let b0: u8 = bytes[pos]
+    pos += 1u64
+
+    // 1. Scalar value change: [01xXzZ][ws*]<id>
+    let vtag: u8 = VALUE_LUT[b0.to_u64()]
+    if vtag < 4u8 {
+        let val: Value = tag_to_value(vtag)
+        // Ultra-fast path: 1-byte or 2-byte IdCode immediately terminated by '\n'
+        if pos + 1u64 < n {
+            let c0: u8 = bytes[pos]
+            if c0 >= ID_CHAR_MIN && c0 <= ID_CHAR_MAX {
+                let c1: u8 = bytes[pos + 1u64]
+                if c1 == '\n' {
+                    p.pos = pos + 2u64
+                    p.line = line + 1u64
+                    return .Some(.ChangeScalar(IdCode { raw: (c0 - ID_CHAR_MIN).to_u64() }, val))
+                }
+                if c1 >= ID_CHAR_MIN && c1 <= ID_CHAR_MAX && pos + 2u64 < n && bytes[pos + 2u64] == '\n' {
+                    p.pos = pos + 3u64
+                    p.line = line + 1u64
+                    let raw: u64 = ((c1 - ID_CHAR_MIN).to_u64() + 1u64) * NUM_ID_CHARS
+                        + (c0 - ID_CHAR_MIN).to_u64()
+                    return .Some(.ChangeScalar(IdCode { raw }, val))
+                }
+            }
+        }
+        p.pos = pos
+        p.line = line
+        let id: IdCode = read_id_code(mut p)?
+        return .Some(.ChangeScalar(id, val))
+    }
+
+    // 2. Vector value change: [bB][ws*]<bits><ws+><id>
+    if b0 == 'b' || b0 == 'B' {
+        while pos < n {
+            let b: u8 = bytes[pos]
+            if b == '\n' {
+                line += 1u64
+                pos += 1u64
+            } else if b == ' ' || b == '\r' || b == '\t' {
+                pos += 1u64
+            } else {
+                break
+            }
+        }
+        let bits_start: u64 = pos
+        while pos < n {
+            let b: u8 = bytes[pos]
+            let tag: u8 = VALUE_LUT[b.to_u64()]
+            if tag < 4u8 {
+                pos += 1u64
+            } else if tag == 0x80u8 {
+                break
+            } else {
+                p.pos = pos
+                p.line = line
+                fail VcdError.at(line, .InvalidValueChar { byte: b })
+            }
+        }
+        if pos == bits_start {
+            p.pos = pos
+            p.line = line
+            if pos >= n {
+                fail VcdError.at(line, .UnexpectedEof)
+            }
+            fail VcdError.at(line, .EmptyVector)
+        }
+        let bits_end: u64 = pos
+        // Fast path: single space + 1- or 2-char IdCode + '\n'
+        if pos + 2u64 < n && bytes[pos] == ' ' {
+            let id_pos: u64 = pos + 1u64
+            let c0: u8 = bytes[id_pos]
+            if c0 >= ID_CHAR_MIN && c0 <= ID_CHAR_MAX {
+                let c1: u8 = bytes[id_pos + 1u64]
+                if c1 == '\n' {
+                    p.pos = id_pos + 2u64
+                    p.line = line + 1u64
+                    return .Some(.ChangeVector(IdCode { raw: (c0 - ID_CHAR_MIN).to_u64() }, p.bytes[bits_start..bits_end]))
+                }
+                if c1 >= ID_CHAR_MIN && c1 <= ID_CHAR_MAX && id_pos + 2u64 < n && bytes[id_pos + 2u64] == '\n' {
+                    p.pos = id_pos + 3u64
+                    p.line = line + 1u64
+                    let raw: u64 = ((c1 - ID_CHAR_MIN).to_u64() + 1u64) * NUM_ID_CHARS
+                        + (c0 - ID_CHAR_MIN).to_u64()
+                    return .Some(.ChangeVector(IdCode { raw }, p.bytes[bits_start..bits_end]))
+                }
+            }
+        }
+        p.pos = pos
+        p.line = line
+        let id: IdCode = read_id_code(mut p)?
+        return .Some(.ChangeVector(id, p.bytes[bits_start..bits_end]))
+    }
+
+    // 3. Timestamp: #[ws*]<u64>
+    if b0 == '#' {
+        while pos < n {
+            let b: u8 = bytes[pos]
+            if b == '\n' {
+                line += 1u64
+                pos += 1u64
+            } else if b == ' ' || b == '\r' || b == '\t' {
+                pos += 1u64
+            } else {
+                break
+            }
+        }
+        if pos >= n {
+            p.pos = pos
+            p.line = line
+            fail VcdError.at(line, .UnexpectedEof)
+        }
+        let d0: u8 = bytes[pos]
+        if d0 < '0' || d0 > '9' {
+            p.pos = pos
+            p.line = line
+            fail VcdError.at(line, .InvalidInteger)
+        }
+        let ts: u64 = (d0 - '0').to_u64()
+        pos += 1u64
+        while pos < n {
+            let b: u8 = bytes[pos]
+            if b >= '0' && b <= '9' {
+                let d: u64 = (b - '0').to_u64()
+                if ts > 1_844_674_407_370_955_161u64
+                    || (ts == 1_844_674_407_370_955_161u64 && d > 5u64)
+                {
+                    p.pos = pos
+                    p.line = line
+                    fail VcdError.at(line, .IntegerOverflow)
+                }
+                ts = ts * 10u64 + d
+                pos += 1u64
+            } else if b == '\n' {
+                p.pos = pos + 1u64
+                p.line = line + 1u64
+                return .Some(.Timestamp(ts))
+            } else if b == ' ' || b == '\r' || b == '\t' {
+                p.pos = pos + 1u64
+                p.line = line
+                return .Some(.Timestamp(ts))
+            } else {
+                p.pos = pos
+                p.line = line
+                fail VcdError.at(line, .InvalidInteger)
+            }
+        }
+        p.pos = pos
+        p.line = line
+        return .Some(.Timestamp(ts))
+    }
+
+    // 4. Real value change: [rR]<float> <id>
+    if b0 == 'r' || b0 == 'R' {
+        p.pos = pos
+        p.line = line
+        return .Some(parse_real_command(mut p)?)
+    }
+
+    // 5. String value change (GTKWave / Verilator): [sS]<str> <id>
+    if b0 == 's' || b0 == 'S' {
+        p.pos = pos
+        p.line = line
+        return .Some(parse_string_command(mut p)?)
+    }
+
+    // 6. Dollar directive ($dumpvars, $end, $var, $scope, $timescale, ...)
+    if b0 == '$' {
+        p.pos = pos
+        p.line = line
+        return .Some(parse_dollar_command(mut p, line)?)
+    }
+
+    p.pos = pos
+    p.line = line
+    fail VcdError.at(line, .UnexpectedCharacter { byte: b0 })
+}
+
+// ---------------------------------------------------------------------------
+// Header Parser (Iterative with Explicit Nesting-Depth Guard)
+// ---------------------------------------------------------------------------
+
+/// Parse the VCD header up to and including `$enddefinitions $end`, enforcing a custom
+/// maximum `$scope` nesting depth (`max_depth`).
+///
+/// After returning, the cursor is positioned immediately past `$enddefinitions $end`, ready
+/// for zero-allocation streaming via `Parser.next_command`.
+pub fn Parser.parse_header_with_max_depth(mut p: Parser, max_depth: u64) -> Header fails { VcdError } {
+    let header: Header = Header.empty()
+    let stack: Vec<Scope> = Vec.new<Scope>()
+
+    loop {
+        skip_ws(mut p)
+        let cmd_line: u64 = p.line
+        let .Some(cmd) = p.next_command()? else {
+            fail VcdError.at(p.line, .UnexpectedEof)
+        }
+        match cmd {
+            .Enddefinitions => {
+                if !stack.is_empty() {
+                    fail VcdError.at(cmd_line, .UnclosedScope)
+                }
+                break
+            },
+            .Date(b) => {
+                if !stack.is_empty() {
+                    fail VcdError.at(cmd_line, .UnexpectedHeaderCommand)
+                }
+                let s: str = std.text.from_utf8_slice(b) catch {
+                    std.Malformed { .. } => fail VcdError.at(cmd_line, .InvalidUtf8),
+                }
+                header.date = .Some(move s)
+            },
+            .Version(b) => {
+                if !stack.is_empty() {
+                    fail VcdError.at(cmd_line, .UnexpectedHeaderCommand)
+                }
+                let s: str = std.text.from_utf8_slice(b) catch {
+                    std.Malformed { .. } => fail VcdError.at(cmd_line, .InvalidUtf8),
+                }
+                header.version = .Some(move s)
+            },
+            .Timescale(ts) => {
+                if !stack.is_empty() {
+                    fail VcdError.at(cmd_line, .UnexpectedHeaderCommand)
+                }
+                header.timescale = .Some(ts)
+            },
+            .Comment(b) => {
+                let s: str = std.text.from_utf8_slice(b) catch {
+                    std.Malformed { .. } => fail VcdError.at(cmd_line, .InvalidUtf8),
+                }
+                if stack.is_empty() {
+                    header.items.push(.Comment(move s))
+                } else {
+                    let top: u64 = stack.len() - 1u64
+                    stack[top].items.push(.Comment(move s))
+                }
+            },
+            .ScopeDef { scope_type, identifier } => {
+                if stack.len() >= max_depth {
+                    fail VcdError.at(cmd_line, .ScopeTooDeep)
+                }
+                let id_str: str = std.text.from_utf8_slice(identifier) catch {
+                    std.Malformed { .. } => fail VcdError.at(cmd_line, .InvalidUtf8),
+                }
+                stack.push(Scope.new(scope_type, move id_str))
+            },
+            .Upscope => {
+                if stack.is_empty() {
+                    fail VcdError.at(cmd_line, .UnmatchedUpscope)
+                }
+                let finished: Scope = stack.pop() catch {
+                    NotFound {} => fail VcdError.at(cmd_line, .UnmatchedUpscope),
+                }
+                if stack.is_empty() {
+                    header.items.push(.Scope(move finished))
+                } else {
+                    let top: u64 = stack.len() - 1u64
+                    stack[top].items.push(.Scope(move finished))
+                }
+            },
+            .VarDef { var_type, size, code, reference, index } => {
+                let ref_str: str = std.text.from_utf8_slice(reference) catch {
+                    std.Malformed { .. } => fail VcdError.at(cmd_line, .InvalidUtf8),
+                }
+                let v: Var = Var.new(var_type, size, code, move ref_str, index)
+                if stack.is_empty() {
+                    header.items.push(.Var(move v))
+                } else {
+                    let top: u64 = stack.len() - 1u64
+                    stack[top].items.push(.Var(move v))
+                }
+            },
+            _ => fail VcdError.at(cmd_line, .UnexpectedHeaderCommand),
+        }
+    }
+
+    header
+}
+
+/// Parse the VCD header up to and including `$enddefinitions $end` using the default nesting
+/// guard (`MAX_SCOPE_DEPTH = 128`).
+pub fn Parser.parse_header(mut p: Parser) -> Header fails { VcdError } {
+    p.parse_header_with_max_depth(MAX_SCOPE_DEPTH)?
+}

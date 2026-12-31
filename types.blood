@@ -1,0 +1,909 @@
+/// IEEE 1364-2005 §18.2 VCD core data types, identifier codes (`IdCode`), four-state logic
+/// values (`Value`), timescale units, scope/variable kinds, reference indices, and header
+/// hierarchy structures (`Header`, `Scope`, `Var`, `ScopeItem`).
+namespace vcd_waveform
+
+// ---------------------------------------------------------------------------
+// Constants & Lookup Tables
+// ---------------------------------------------------------------------------
+
+/// Minimum printable ASCII byte valid in a VCD identifier code (`'!'`, `0x21`).
+pub const ID_CHAR_MIN: u8 = 0x21u8
+
+/// Maximum printable ASCII byte valid in a VCD identifier code (`'~'`, `0x7E`).
+pub const ID_CHAR_MAX: u8 = 0x7Eu8
+
+/// Number of printable ASCII characters in the VCD identifier alphabet (`94`).
+pub const NUM_ID_CHARS: u64 = 94u64
+
+/// Maximum number of ASCII characters in a 64-bit bijective base-94 `IdCode` (`10`).
+pub const ID_MAX_LEN: u64 = 10u64
+
+/// Default maximum `$scope` nesting depth allowed by `Parser.parse_header`.
+pub const MAX_SCOPE_DEPTH: u64 = 128u64
+
+/// 256-entry lookup table for fast four-state logic value & whitespace classification:
+/// - `0` = `'0'` (`V0`)
+/// - `1` = `'1'` (`V1`)
+/// - `2` = `'x'` / `'X'` (`X`)
+/// - `3` = `'z'` / `'Z'` (`Z`)
+/// - `0x80` = ASCII whitespace (`' '`, `'\t'`, `'\n'`, `'\r'`)
+/// - `0xFF` = invalid value byte
+pub const VALUE_LUT: [u8; 256] = [
+    // 0x00..0x0F: 0x09='\t', 0x0A='\n', 0x0D='\r'
+    0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+    0xFFu8, 0x80u8, 0x80u8, 0xFFu8, 0xFFu8, 0x80u8, 0xFFu8, 0xFFu8,
+    // 0x10..0x1F
+    0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+    0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+    // 0x20..0x2F: 0x20=' '
+    0x80u8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+    0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+    // 0x30..0x3F: 0x30='0', 0x31='1'
+    0x00u8, 0x01u8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+    0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+    // 0x40..0x4F
+    0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+    0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+    // 0x50..0x5F: 0x58='X', 0x5A='Z'
+    0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+    0x02u8, 0xFFu8, 0x03u8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+    // 0x60..0x6F
+    0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+    0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+    // 0x70..0x7F: 0x78='x', 0x7A='z'
+    0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+    0x02u8, 0xFFu8, 0x03u8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+    // 0x80..0xFF
+    0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+    0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+    0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+    0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+    0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+    0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+    0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+    0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+    0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+    0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+    0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+    0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+    0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+    0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+    0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+    0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+]
+
+// ---------------------------------------------------------------------------
+// IdCode — Compact 64-bit Bijective Base-94 Printable ASCII Identifier
+// ---------------------------------------------------------------------------
+
+/// Compact VCD variable identifier code (`0x21..=0x7E`, `'!'..='~'`).
+///
+/// Encoded bit-for-bit identically to `rust-vcd` (`vcd::IdCode`): bijective base-94
+/// little-endian numbering where `'!'` -> `0`, `'~'` -> `93`, `"!!"` -> `94`, `"n0"` -> `1581`.
+/// Supports up to 10 ASCII characters (every representable `u64`) without heap allocation.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct IdCode {
+    pub raw: u64
+}
+
+/// Return the first canonical identifier code (`IdCode(0)`, serialized as `"!"`).
+@inline(always)
+pub fn IdCode.first() -> IdCode {
+    IdCode { raw: 0u64 }
+}
+
+/// Wrap a raw `u64` identifier number into an `IdCode`.
+@inline(always)
+pub fn IdCode.from_u64(v: u64) -> IdCode {
+    IdCode { raw: v }
+}
+
+/// Extract the raw `u64` identifier number (matching `u64::from(vcd::IdCode)`).
+@inline(always)
+pub fn IdCode.to_u64(id: IdCode) -> u64 {
+    id.raw
+}
+
+/// Return the next sequential `IdCode`.
+@inline(always)
+pub fn IdCode.next(id: IdCode) -> IdCode {
+    IdCode { raw: id.raw + 1u64 }
+}
+
+/// Parse an `IdCode` from raw ASCII bytes (`0x21..=0x7E`) with zero heap allocations.
+@inline
+pub fn IdCode.parse_bytes(bytes: [u8]) -> IdCode fails { VcdError } {
+    let n: u64 = bytes.len()
+    if n == 0u64 {
+        fail VcdError.new(.EmptyIdCode)
+    }
+    if n == 1u64 {
+        let b0: u8 = bytes[0u64]
+        if b0 < ID_CHAR_MIN || b0 > ID_CHAR_MAX {
+            fail VcdError.new(.InvalidIdCodeChar { byte: b0 })
+        }
+        return IdCode { raw: (b0 - ID_CHAR_MIN).to_u64() }
+    }
+    if n == 2u64 {
+        let b0: u8 = bytes[0u64]
+        let b1: u8 = bytes[1u64]
+        if b1 < ID_CHAR_MIN || b1 > ID_CHAR_MAX {
+            fail VcdError.new(.InvalidIdCodeChar { byte: b1 })
+        }
+        if b0 < ID_CHAR_MIN || b0 > ID_CHAR_MAX {
+            fail VcdError.new(.InvalidIdCodeChar { byte: b0 })
+        }
+        let raw: u64 = ((b1 - ID_CHAR_MIN).to_u64() + 1u64) * NUM_ID_CHARS + (b0 - ID_CHAR_MIN).to_u64()
+        return IdCode { raw }
+    }
+    let acc: u64 = 0u64
+    let i: u64 = n
+    while i > 1u64 {
+        i -= 1u64
+        let b: u8 = bytes[i]
+        if b < ID_CHAR_MIN || b > ID_CHAR_MAX {
+            fail VcdError.new(.InvalidIdCodeChar { byte: b })
+        }
+        let c: u64 = (b - ID_CHAR_MIN).to_u64() + 1u64
+        let prod: u64 = acc.checked_mul(NUM_ID_CHARS) catch {
+            std.Overflow {} => fail VcdError.new(.IdCodeTooLong),
+        }
+        acc = prod.checked_add(c) catch {
+            std.Overflow {} => fail VcdError.new(.IdCodeTooLong),
+        }
+    }
+    let b0: u8 = bytes[0u64]
+    if b0 < ID_CHAR_MIN || b0 > ID_CHAR_MAX {
+        fail VcdError.new(.InvalidIdCodeChar { byte: b0 })
+    }
+    let prod0: u64 = acc.checked_mul(NUM_ID_CHARS) catch {
+        std.Overflow {} => fail VcdError.new(.IdCodeTooLong),
+    }
+    let final_raw: u64 = prod0.checked_add((b0 - ID_CHAR_MIN).to_u64()) catch {
+        std.Overflow {} => fail VcdError.new(.IdCodeTooLong),
+    }
+    IdCode { raw: final_raw }
+}
+
+/// Parse an `IdCode` from a `str`.
+@inline
+pub fn IdCode.parse(s: str) -> IdCode fails { VcdError } {
+    IdCode.parse_bytes(s)?
+}
+
+/// Encode `id` into a fixed 10-byte stack buffer, returning the written length (`1..=10`).
+@inline
+pub fn IdCode.encode_buf(id: IdCode, mut out: [u8; 10]) -> u64 {
+    let v: u64 = id.raw
+    let n: u64 = 0u64
+    loop {
+        let r: u64 = v % NUM_ID_CHARS
+        out[n] = r.to_u8() + ID_CHAR_MIN
+        n += 1u64
+        if v < NUM_ID_CHARS {
+            break
+        }
+        v = (v / NUM_ID_CHARS) - 1u64
+    }
+    n
+}
+
+/// Return the ASCII byte length (`1..=10`) of `id` when formatted.
+@inline
+pub fn IdCode.encoded_len(id: IdCode) -> u64 {
+    let v: u64 = id.raw
+    let n: u64 = 0u64
+    loop {
+        n += 1u64
+        if v < NUM_ID_CHARS {
+            break
+        }
+        v = (v / NUM_ID_CHARS) - 1u64
+    }
+    n
+}
+
+/// Append the canonical ASCII representation of `id` directly to `out`.
+@inline
+pub fn IdCode.write_to(id: IdCode, mut out: std.bytes.Bytes) {
+    let buf: [u8; 10] = [0u8; 10]
+    let n: u64 = id.encode_buf(mut buf)
+    out.push_bytes(buf[0u64..n])
+}
+
+/// Format `id` as an owned `str`.
+pub fn IdCode.to_str(id: IdCode) -> str {
+    let buf: [u8; 10] = [0u8; 10]
+    let n: u64 = id.encode_buf(mut buf)
+    std.text.from_utf8_slice(buf[0u64..n]) catch { std.Malformed { .. } => "!" }
+}
+
+// ---------------------------------------------------------------------------
+// Value — Four-State Logic Scalar (`0`, `1`, `x`, `z`)
+// ---------------------------------------------------------------------------
+
+/// IEEE 1364 four-state digital logic value.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum Value {
+    /// Logic low (`'0'`).
+    V0
+    /// Logic high (`'1'`).
+    V1
+    /// Unknown / uninitialized (`'x'` / `'X'`).
+    X
+    /// High-impedance (`'z'` / `'Z'`).
+    Z
+}
+
+/// Decode a single ASCII byte (`'0'`, `'1'`, `'x'`, `'X'`, `'z'`, `'Z'`) into a `Value`.
+@inline(always)
+pub fn Value.from_byte(b: u8) -> Value fails { VcdError } {
+    match VALUE_LUT[b.to_u64()] {
+        0u8 => .V0,
+        1u8 => .V1,
+        2u8 => .X,
+        3u8 => .Z,
+        _ => fail VcdError.new(.InvalidValueChar { byte: b }),
+    }
+}
+
+/// Decode a byte already known to be a valid VCD logic character into its numeric tag
+/// (`0`=`V0`, `1`=`V1`, `2`=`X`, `3`=`Z`), or `0xFF` if invalid.
+@inline(always)
+pub fn decode_value_byte(b: u8) -> u8 {
+    VALUE_LUT[b.to_u64()]
+}
+
+/// Convert a `Value` to its canonical lowercase ASCII byte (`'0'`, `'1'`, `'x'`, `'z'`).
+@inline(always)
+pub fn Value.to_byte(v: Value) -> u8 {
+    match v {
+        .V0 => '0',
+        .V1 => '1',
+        .X => 'x',
+        .Z => 'z',
+    }
+}
+
+/// Convert a `Value` to its compact 2-bit ordinal (`V0=0`, `V1=1`, `X=2`, `Z=3`).
+@inline(always)
+pub fn Value.to_u8(v: Value) -> u8 {
+    match v {
+        .V0 => 0u8,
+        .V1 => 1u8,
+        .X => 2u8,
+        .Z => 3u8,
+    }
+}
+
+/// Convert a boolean (`false` -> `V0`, `true` -> `V1`).
+@inline(always)
+pub fn Value.from_bool(b: bool) -> Value {
+    if b { .V1 } else { .V0 }
+}
+
+/// Parse a 1-byte string into a `Value`.
+pub fn Value.parse(s: str) -> Value fails { VcdError } {
+    let b: [u8] = s
+    if b.len() != 1u64 {
+        let ch: u8 = if b.len() > 0u64 { b[0u64] } else { 0u8 }
+        fail VcdError.new(.InvalidValueChar { byte: ch })
+    }
+    Value.from_byte(b[0u64])?
+}
+
+/// Return the canonical 1-character string (`"0"`, `"1"`, `"x"`, `"z"`).
+@inline(always)
+pub fn Value.as_str(v: Value) -> str {
+    match v {
+        .V0 => "0",
+        .V1 => "1",
+        .X => "x",
+        .Z => "z",
+    }
+}
+
+// ---------------------------------------------------------------------------
+// TimescaleUnit & Timescale
+// ---------------------------------------------------------------------------
+
+/// Time unit for the `$timescale` header directive.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum TimescaleUnit {
+    /// Seconds (`10^0` s).
+    S
+    /// Milliseconds (`10^-3` s).
+    MS
+    /// Microseconds (`10^-6` s).
+    US
+    /// Nanoseconds (`10^-9` s).
+    NS
+    /// Picoseconds (`10^-12` s).
+    PS
+    /// Femtoseconds (`10^-15` s).
+    FS
+}
+
+/// Parse a `TimescaleUnit` from ASCII bytes (`s`, `ms`, `us`, `ns`, `ps`, `fs`).
+@inline
+pub fn TimescaleUnit.parse_bytes(b: [u8]) -> TimescaleUnit fails { VcdError } {
+    let n: u64 = b.len()
+    if n == 1u64 {
+        if b[0u64] == 's' {
+            return .S
+        }
+        fail VcdError.new(.InvalidTimescaleUnit)
+    }
+    if n == 2u64 && b[1u64] == 's' {
+        match b[0u64] {
+            'm' => return .MS,
+            'u' => return .US,
+            'n' => return .NS,
+            'p' => return .PS,
+            'f' => return .FS,
+            _ => fail VcdError.new(.InvalidTimescaleUnit),
+        }
+    }
+    fail VcdError.new(.InvalidTimescaleUnit)
+}
+
+/// Parse a `TimescaleUnit` from a `str`.
+@inline
+pub fn TimescaleUnit.parse(s: str) -> TimescaleUnit fails { VcdError } {
+    TimescaleUnit.parse_bytes(s)?
+}
+
+/// Return the canonical lowercase string (`"s"`, `"ms"`, `"us"`, `"ns"`, `"ps"`, `"fs"`).
+@inline(always)
+pub fn TimescaleUnit.as_str(u: TimescaleUnit) -> str {
+    match u {
+        .S => "s",
+        .MS => "ms",
+        .US => "us",
+        .NS => "ns",
+        .PS => "ps",
+        .FS => "fs",
+    }
+}
+
+/// Return the compact ordinal (`S=0, MS=1, US=2, NS=3, PS=4, FS=5`).
+@inline(always)
+pub fn TimescaleUnit.to_u8(u: TimescaleUnit) -> u8 {
+    match u {
+        .S => 0u8,
+        .MS => 1u8,
+        .US => 2u8,
+        .NS => 3u8,
+        .PS => 4u8,
+        .FS => 5u8,
+    }
+}
+
+/// Return the number of unit ticks per second (`1` .. `1_000_000_000_000_000`).
+@inline(always)
+pub fn TimescaleUnit.divisor(u: TimescaleUnit) -> u64 {
+    match u {
+        .S => 1u64,
+        .MS => 1_000u64,
+        .US => 1_000_000u64,
+        .NS => 1_000_000_000u64,
+        .PS => 1_000_000_000_000u64,
+        .FS => 1_000_000_000_000_000u64,
+    }
+}
+
+/// Return the duration of one tick in seconds as an `f64`.
+@inline(always)
+pub fn TimescaleUnit.fraction(u: TimescaleUnit) -> f64 {
+    1.0 / u.divisor().to_f64()
+}
+
+/// Parsed `$timescale` quantity and unit (e.g., `1 ns`, `100 ps`).
+@derive(Copy, Eq, Show)
+pub struct Timescale {
+    pub magnitude: u32
+    pub unit: TimescaleUnit
+}
+
+// ---------------------------------------------------------------------------
+// ScopeType — IEEE 1364 + SystemVerilog / Verilator / GTKWave Scope Kinds
+// ---------------------------------------------------------------------------
+
+/// Type of a `$scope` block.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum ScopeType {
+    Module
+    Task
+    Function
+    Begin
+    Fork
+    Generate
+    Struct
+    Union
+    Class
+    Interface
+    Package
+    Program
+}
+
+/// Parse a `ScopeType` from ASCII bytes.
+pub fn ScopeType.parse_bytes(b: [u8]) -> ScopeType fails { VcdError } {
+    if std.bytes.eq(b, "module") { return .Module }
+    if std.bytes.eq(b, "task") { return .Task }
+    if std.bytes.eq(b, "function") { return .Function }
+    if std.bytes.eq(b, "begin") { return .Begin }
+    if std.bytes.eq(b, "fork") { return .Fork }
+    if std.bytes.eq(b, "generate") { return .Generate }
+    if std.bytes.eq(b, "struct") { return .Struct }
+    if std.bytes.eq(b, "union") { return .Union }
+    if std.bytes.eq(b, "class") { return .Class }
+    if std.bytes.eq(b, "interface") { return .Interface }
+    if std.bytes.eq(b, "package") { return .Package }
+    if std.bytes.eq(b, "program") { return .Program }
+    fail VcdError.new(.InvalidScopeType)
+}
+
+/// Parse a `ScopeType` from a `str`.
+@inline
+pub fn ScopeType.parse(s: str) -> ScopeType fails { VcdError } {
+    ScopeType.parse_bytes(s)?
+}
+
+/// Return the canonical lowercase keyword for `ScopeType`.
+pub fn ScopeType.as_str(st: ScopeType) -> str {
+    match st {
+        .Module => "module",
+        .Task => "task",
+        .Function => "function",
+        .Begin => "begin",
+        .Fork => "fork",
+        .Generate => "generate",
+        .Struct => "struct",
+        .Union => "union",
+        .Class => "class",
+        .Interface => "interface",
+        .Package => "package",
+        .Program => "program",
+    }
+}
+
+// ---------------------------------------------------------------------------
+// VarType — IEEE 1364 + SystemVerilog / Verilator / GTKWave Variable Kinds
+// ---------------------------------------------------------------------------
+
+/// Type of a `$var` signal definition.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum VarType {
+    Event
+    Integer
+    Parameter
+    Real
+    Reg
+    Supply0
+    Supply1
+    Time
+    Tri
+    TriAnd
+    TriOr
+    TriReg
+    Tri0
+    Tri1
+    WAnd
+    Wire
+    WOr
+    String
+    Port
+    Bit
+    Logic
+    Int
+    ShortInt
+    LongInt
+    Byte
+    Enum
+    ShortReal
+}
+
+/// Parse a `VarType` from ASCII bytes.
+pub fn VarType.parse_bytes(b: [u8]) -> VarType fails { VcdError } {
+    if b.len() == 0u64 {
+        fail VcdError.new(.InvalidVarType)
+    }
+    // Fast dispatch on first byte
+    match b[0u64] {
+        'w' => {
+            if std.bytes.eq(b, "wire") { return .Wire }
+            if std.bytes.eq(b, "wand") { return .WAnd }
+            if std.bytes.eq(b, "wor") { return .WOr }
+        },
+        'r' => {
+            if std.bytes.eq(b, "reg") { return .Reg }
+            if std.bytes.eq(b, "real") { return .Real }
+        },
+        'i' => {
+            if std.bytes.eq(b, "integer") { return .Integer }
+            if std.bytes.eq(b, "int") { return .Int }
+        },
+        't' => {
+            if std.bytes.eq(b, "time") { return .Time }
+            if std.bytes.eq(b, "tri") { return .Tri }
+            if std.bytes.eq(b, "triand") { return .TriAnd }
+            if std.bytes.eq(b, "trior") { return .TriOr }
+            if std.bytes.eq(b, "trireg") { return .TriReg }
+            if std.bytes.eq(b, "tri0") { return .Tri0 }
+            if std.bytes.eq(b, "tri1") { return .Tri1 }
+        },
+        's' => {
+            if std.bytes.eq(b, "supply0") { return .Supply0 }
+            if std.bytes.eq(b, "supply1") { return .Supply1 }
+            if std.bytes.eq(b, "string") { return .String }
+            if std.bytes.eq(b, "shortint") { return .ShortInt }
+            if std.bytes.eq(b, "shortreal") { return .ShortReal }
+        },
+        'p' => {
+            if std.bytes.eq(b, "parameter") { return .Parameter }
+            if std.bytes.eq(b, "port") { return .Port }
+        },
+        'e' => {
+            if std.bytes.eq(b, "event") { return .Event }
+            if std.bytes.eq(b, "enum") { return .Enum }
+        },
+        'b' => {
+            if std.bytes.eq(b, "bit") { return .Bit }
+            if std.bytes.eq(b, "byte") { return .Byte }
+        },
+        'l' => {
+            if std.bytes.eq(b, "logic") { return .Logic }
+            if std.bytes.eq(b, "longint") { return .LongInt }
+        },
+        _ => (),
+    }
+    fail VcdError.new(.InvalidVarType)
+}
+
+/// Parse a `VarType` from a `str`.
+@inline
+pub fn VarType.parse(s: str) -> VarType fails { VcdError } {
+    VarType.parse_bytes(s)?
+}
+
+/// Return the canonical lowercase VCD keyword for `VarType`.
+pub fn VarType.as_str(vt: VarType) -> str {
+    match vt {
+        .Event => "event",
+        .Integer => "integer",
+        .Parameter => "parameter",
+        .Real => "real",
+        .Reg => "reg",
+        .Supply0 => "supply0",
+        .Supply1 => "supply1",
+        .Time => "time",
+        .Tri => "tri",
+        .TriAnd => "triand",
+        .TriOr => "trior",
+        .TriReg => "trireg",
+        .Tri0 => "tri0",
+        .Tri1 => "tri1",
+        .WAnd => "wand",
+        .Wire => "wire",
+        .WOr => "wor",
+        .String => "string",
+        .Port => "port",
+        .Bit => "bit",
+        .Logic => "logic",
+        .Int => "int",
+        .ShortInt => "shortint",
+        .LongInt => "longint",
+        .Byte => "byte",
+        .Enum => "enum",
+        .ShortReal => "shortreal",
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ReferenceIndex — Bit-Select `[i]` or Range `[msb:lsb]`
+// ---------------------------------------------------------------------------
+
+/// Optional bit index or slice range attached to a `$var` reference.
+@derive(Copy, Eq, Show)
+pub enum ReferenceIndex {
+    /// Single bit selection (e.g., `[0]`).
+    BitSelect(i32)
+    /// Bit range selection (e.g., `[7:0]` or `[12:-4]`).
+    Range(i32, i32)
+}
+
+@inline
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+priv fn parse_trimmed_i32_bytes(b: [u8]) -> i32 fails { VcdError } {
+    let lo: u64 = 0u64
+    let hi: u64 = b.len()
+    while lo < hi && is_ascii_ws(b[lo]) {
+        lo += 1u64
+    }
+    while hi > lo && is_ascii_ws(b[hi - 1u64]) {
+        hi -= 1u64
+    }
+    if lo >= hi {
+        fail VcdError.new(.InvalidReferenceIndex)
+    }
+    let val: i64 = std.num.parse_i64_bytes(b[lo..hi]) catch {
+        std.Malformed { .. } => fail VcdError.new(.InvalidReferenceIndex),
+        std.Overflow {} => fail VcdError.new(.InvalidReferenceIndex),
+    }
+    if val < std.i32.MIN.to_i64() || val > std.i32.MAX.to_i64() {
+        fail VcdError.new(.InvalidReferenceIndex)
+    }
+    val.to_i32()
+}
+
+/// Parse a `ReferenceIndex` (`[i]` or `[msb:lsb]`, tolerating interior whitespace) from bytes.
+pub fn ReferenceIndex.parse_bytes(b: [u8]) -> ReferenceIndex fails { VcdError } {
+    let n: u64 = b.len()
+    if n < 3u64 || b[0u64] != '[' || b[n - 1u64] != ']' {
+        fail VcdError.new(.InvalidReferenceIndex)
+    }
+    let inner: [u8] = b[1u64..n - 1u64]
+    let colon: u64 = std.bytes.find_byte(inner, 0u64, inner.len(), ':')
+    if colon < inner.len() {
+        let msb: i32 = parse_trimmed_i32_bytes(inner[0u64..colon])?
+        let lsb: i32 = parse_trimmed_i32_bytes(inner[colon + 1u64..inner.len()])?
+        .Range(msb, lsb)
+    } else {
+        let idx: i32 = parse_trimmed_i32_bytes(inner)?
+        .BitSelect(idx)
+    }
+}
+
+/// Parse a `ReferenceIndex` from a `str`.
+@inline
+pub fn ReferenceIndex.parse(s: str) -> ReferenceIndex fails { VcdError } {
+    ReferenceIndex.parse_bytes(s)?
+}
+
+/// Append the canonical `[i]` or `[msb:lsb]` representation to `out`.
+pub fn ReferenceIndex.write_to(idx: ReferenceIndex, mut out: std.bytes.Bytes) {
+    out.push_byte('[')
+    match idx {
+        .BitSelect(i) => out.push_i64(i.to_i64()),
+        .Range(msb, lsb) => {
+            out.push_i64(msb.to_i64())
+            out.push_byte(':')
+            out.push_i64(lsb.to_i64())
+        },
+    }
+    out.push_byte(']')
+}
+
+/// Format a `ReferenceIndex` as an owned `str`.
+pub fn ReferenceIndex.to_str(idx: ReferenceIndex) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16u64)
+    idx.write_to(mut out)
+    out.to_str() catch { std.Malformed { .. } => "[]" }
+}
+
+// ---------------------------------------------------------------------------
+// SimulationCommand
+// ---------------------------------------------------------------------------
+
+/// Simulation command marker used in `$dumpvars`, `$dumpon`, `$dumpoff`, `$dumpall`, `$comment`.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum SimulationCommand {
+    Dumpvars
+    Dumpon
+    Dumpoff
+    Dumpall
+    Comment
+}
+
+/// Return the canonical lowercase VCD keyword (without leading `'$'`).
+@inline(always)
+pub fn SimulationCommand.as_str(c: SimulationCommand) -> str {
+    match c {
+        .Dumpvars => "dumpvars",
+        .Dumpon => "dumpon",
+        .Dumpoff => "dumpoff",
+        .Dumpall => "dumpall",
+        .Comment => "comment",
+    }
+}
+
+/// Return a compact ordinal (`Dumpvars=0, Dumpon=1, Dumpoff=2, Dumpall=3, Comment=4`).
+@inline(always)
+pub fn SimulationCommand.to_u8(c: SimulationCommand) -> u8 {
+    match c {
+        .Dumpvars => 0u8,
+        .Dumpon => 1u8,
+        .Dumpoff => 2u8,
+        .Dumpall => 3u8,
+        .Comment => 4u8,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Header, Scope, Var, ScopeItem — Hierarchical VCD Metadata Model
+// ---------------------------------------------------------------------------
+
+/// Signal variable declared by a `$var` header directive.
+@derive(Eq, Show)
+pub struct Var {
+    pub var_type: VarType
+    pub size: u32
+    pub code: IdCode
+    pub reference: str
+    pub index: Option<ReferenceIndex>
+}
+
+/// Construct a new `Var`.
+pub fn Var.new(
+    var_type: VarType,
+    size: u32,
+    code: IdCode,
+    move reference: str,
+    index: Option<ReferenceIndex>,
+) -> Var {
+    Var { var_type, size, code, reference: move reference, index }
+}
+
+/// Item contained within a `Header` or a nested `Scope`.
+@derive(Eq, Show)
+pub enum ScopeItem {
+    /// Child `$scope ... $upscope` block.
+    Scope(Scope)
+    /// `$var` variable declaration.
+    Var(Var)
+    /// `$comment ... $end` text.
+    Comment(str)
+}
+
+/// Hierarchical `$scope` node containing nested scopes, variables, and comments.
+@derive(Eq, Show)
+pub struct Scope {
+    pub scope_type: ScopeType
+    pub identifier: str
+    pub items: Vec<ScopeItem>
+}
+
+/// Construct an empty `Scope`.
+pub fn Scope.new(scope_type: ScopeType, move identifier: str) -> Scope {
+    Scope { scope_type, identifier: move identifier, items: Vec.new<ScopeItem>() }
+}
+
+/// Look up a direct child variable in `scope` by `reference` name, returning a borrowed view.
+pub fn Scope.find_var(scope: Scope, reference: str) -> Option<view Var> {
+    let i: u64 = 0u64
+    let n: u64 = scope.items.len()
+    while i < n {
+        match scope.items[i] {
+            .Var(v) => {
+                if v.reference == reference {
+                    return .Some(v)
+                }
+            },
+            _ => (),
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Look up a direct child scope in `scope` by `identifier`, returning a borrowed view.
+pub fn Scope.find_scope(scope: Scope, identifier: str) -> Option<view Scope> {
+    let i: u64 = 0u64
+    let n: u64 = scope.items.len()
+    while i < n {
+        match scope.items[i] {
+            .Scope(sc) => {
+                if sc.identifier == identifier {
+                    return .Some(sc)
+                }
+            },
+            _ => (),
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Parsed VCD file header (everything preceding `$enddefinitions $end`).
+@derive(Eq, Show)
+pub struct Header {
+    pub date: Option<str>
+    pub version: Option<str>
+    pub timescale: Option<Timescale>
+    pub items: Vec<ScopeItem>
+}
+
+/// Construct an empty `Header`.
+pub fn Header.empty() -> Header {
+    Header {
+        date: .None,
+        version: .None,
+        timescale: .None,
+        items: Vec.new<ScopeItem>(),
+    }
+}
+
+priv fn find_scope_in_slice(items: [ScopeItem], path: [str], depth: u64) -> Option<view Scope> {
+    let target: str = path[depth]
+    let i: u64 = 0u64
+    let n: u64 = items.len()
+    while i < n {
+        match items[i] {
+            .Scope(sc) => {
+                if sc.identifier == target {
+                    if depth + 1u64 == path.len() {
+                        return .Some(sc)
+                    }
+                    return find_scope_in_slice(sc.items.view_of(), path, depth + 1u64)
+                }
+            },
+            _ => (),
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn find_var_in_slice(items: [ScopeItem], path: [str], depth: u64) -> Option<view Var> {
+    let target: str = path[depth]
+    let is_last: bool = depth + 1u64 == path.len()
+    let i: u64 = 0u64
+    let n: u64 = items.len()
+    while i < n {
+        match items[i] {
+            .Var(v) => {
+                if is_last && v.reference == target {
+                    return .Some(v)
+                }
+            },
+            .Scope(sc) => {
+                if !is_last && sc.identifier == target {
+                    return find_var_in_slice(sc.items.view_of(), path, depth + 1u64)
+                }
+            },
+            .Comment(_) => (),
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Look up a `Scope` along a hierarchical `path` (e.g. `["top", "cpu", "alu"]`).
+pub fn Header.find_scope(header: Header, path: [str]) -> Option<view Scope> {
+    if path.len() == 0u64 {
+        return .None
+    }
+    find_scope_in_slice(header.items.view_of(), path, 0u64)
+}
+
+/// Look up a `Var` along a hierarchical `path` (e.g. `["top", "cpu", "clk"]` or `["clk"]`).
+pub fn Header.find_var(header: Header, path: [str]) -> Option<view Var> {
+    if path.len() == 0u64 {
+        return .None
+    }
+    find_var_in_slice(header.items.view_of(), path, 0u64)
+}
+
+priv fn count_vars_in_slice(items: [ScopeItem]) -> u64 {
+    let total: u64 = 0u64
+    let i: u64 = 0u64
+    let n: u64 = items.len()
+    while i < n {
+        match items[i] {
+            .Var(_) => total += 1u64,
+            .Scope(sc) => total += count_vars_in_slice(sc.items.view_of()),
+            .Comment(_) => (),
+        }
+        i += 1u64
+    }
+    total
+}
+
+/// Count the total number of `$var` declarations recursively across the entire header tree.
+pub fn Header.var_count(header: Header) -> u64 {
+    count_vars_in_slice(header.items.view_of())
+}
