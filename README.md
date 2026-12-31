@@ -129,6 +129,27 @@ let wire_bytes: [u8] = w.as_bytes()
 - **Extended VCD (EVCD, IEEE 1364 §18.3):** `p<port>` directional strength events and `$vcdclose` are not implemented in `v0.1.0` (matching `rust-vcd 0.7.0`).
 - **In-memory slice input:** `Parser` operates on `[u8]` for zero-allocation, zero-I/O freestanding compatibility; callers reading multi-gigabyte files from disk should map or chunk externally.
 
+<!-- blood-libs:benchmarks:start -->
+## Benchmarks (Blood `v0.0.26` / pkg `v0.1.0` vs Rust `1.101`)
+
+Measured on Linux x86_64 (AMD Ryzen 9 9950X3D, Ubuntu 24.04 Docker, Clang 18.1.3, LLD/`wasm-ld` 18.1.3, `rustc 1.101.0`, Node.js v22.24.0 V8, `wasm-opt` 108, `gzip -9 -n`) against `kevinmehall/rust-vcd`@2e451f83 using identical fixtures, identical FNV-1a 64-bit output checksums (`6823099795554294245`), ABBA interleaving, and `5×` liveness gates. Full harness and all 140 libraries: [`Blood-Libs/benchmarks`](https://github.com/Blood-Libs/benchmarks).
+
+**Workload:** 140-vcd-waveform Benchmark Workload (IEEE 1364 VCD Header & Streaming Value-Change Parse)
+
+| Metric | Blood `v0.0.26` (`0 unsafe`) | Rust `1.101` (`lto=fat`) | Comparison |
+|---|---:|---:|---|
+| **Native x86_64 speed** (median, 15 ABBA) | 0.208 ms/call | 0.882 ms/call | **Blood 4.24× faster** |
+| **Native Peak RSS** (`/usr/bin/time -v`) | 1912 KiB | 2156 KiB | -11% |
+| **Native ELF binary** (stripped release) | 205.5 KiB | 343.4 KiB | -40% |
+| **Release build time** (cold) | 2.6s | 3.2s | 1.2× faster Blood build |
+| **WASM32 speed** (Node V8, 0 host imports) | 0.259 ms/call | 1.406 ms/call | **Blood 5.44× faster** |
+| **WASM32 `speed` size** (raw / `gzip -9 -n`) | 84.4 KiB / **38.2 KiB** | 74.7 KiB / 37.1 KiB | +3% gzip |
+| **WASM32 `size + wasm-opt -Oz`** (raw / gz) | 58.4 KiB / **33.2 KiB** | 64.6 KiB / 36.8 KiB | -10% gzip |
+| **Native LLVM test suite** (`--engine native`) | `ok listed=0 picked=33 executed=33 passed=33 failed=0 skipped=0 refused=0` (1.62s) | — | 0 failed, 0 refused |
+
+> **Honest note:** **Blood is 4.24× faster natively** (`0.208 ms` vs `0.882 ms`) and **Blood is 5.44× faster in WASM32** (-10% `Oz` gz), with `0 unsafe`, `caps: []`, -40% native ELF, and -11% Peak RSS.
+<!-- blood-libs:benchmarks:end -->
+
 ## Credits & License
 
 Independent clean-room pure Blood implementation inspired by [`kevinmehall/rust-vcd`](https://github.com/kevinmehall/rust-vcd) (MIT). See [`NOTICE.md`](NOTICE.md) and [`LICENSE`](LICENSE) (MIT).
